@@ -1,0 +1,4 @@
+inventory.db
+inventory.db-*
+.env
+*.log

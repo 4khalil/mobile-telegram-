@@ -1,0 +1,14 @@
+{
+  "name": "screenshop/inventory-telegram-web",
+  "description": "RTL Arabic Web Dashboard & Telegram Bot for Phone Screen Inventory, Orders, Invoices, and Profit Tracking",
+  "type": "project",
+  "require": {
+    "php": "^8.1",
+    "ext-pdo_sqlite": "*",
+    "ext-curl": "*",
+    "ext-mbstring": "*",
+    "ext-openssl": "*",
+    "ext-json": "*",
+    "ext-session": "*"
+  }
+}

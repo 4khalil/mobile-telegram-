@@ -1,0 +1,29 @@
+# Example Nginx server block for VPS deployment
+server {
+    listen 80;
+    server_name example.com www.example.com;
+    root /var/www/screenshop;
+    index index.php;
+
+    charset utf-8;
+
+    # Block internal directories, hidden files, SQLite database, and CLI worker
+    location ~ ^/(php_src|tests_php)/ {
+        deny all;
+        return 403;
+    }
+
+    location ~* (^/\.|\.(db|db-shm|db-wal|db-journal|sqlite|sqlite3|bat|sh|log|md|txt|zip|pem|json|lock|example)$|^/Dockerfile$|^/bot_worker\.php$) {
+        deny all;
+        return 403;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    location ~ \.php$ {
+        include snippets/fastcgi-php.conf;
+        fastcgi_pass unix:/run/php/php8.2-fpm.sock;
+    }
+}

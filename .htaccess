@@ -1,0 +1,19 @@
+# Protect sensitive files and internal directories on Apache / LiteSpeed
+Options -Indexes
+DirectoryIndex index.php
+AddDefaultCharset UTF-8
+
+<FilesMatch "(^\.|\.(db|db-shm|db-wal|db-journal|sqlite|sqlite3|bat|sh|log|md|txt|zip|pem|json|lock|example)|^Dockerfile|^bot_worker\.php)$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule ^(php_src|tests_php)/ - [F,L]
+</IfModule>
