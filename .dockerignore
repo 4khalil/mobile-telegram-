@@ -1,3 +1,7 @@
 *.log
 .git
 .gitignore
+inventory.db
+inventory.db-*
+.env
+tests_php

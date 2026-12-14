@@ -461,6 +461,9 @@ try {
     }
 } catch (InvalidArgumentException $e) {
     json_response(['ok' => false, 'error' => $e->getMessage()], 400);
+} catch (PDOException $e) {
+    error_log('screenshop db error: ' . $e->getMessage());
+    json_response(['ok' => false, 'error' => 'حدث خطأ في قاعدة البيانات. يرجى المحاولة لاحقاً.'], 500);
 } catch (Throwable $e) {
     json_response(['ok' => false, 'error' => $e->getMessage()], 500);
 }

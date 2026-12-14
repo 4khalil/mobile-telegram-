@@ -867,6 +867,13 @@ class InventoryDatabase
         $wasCommitted = in_array($existing['status'], $committed, true);
         $willBeCommitted = in_array($cleanStatus, $committed, true);
 
+        if (!$wasCommitted && $willBeCommitted && $existing['screen_id'] !== null) {
+            $stockScreen = $this->getScreen((int)$existing['screen_id']);
+            if ($stockScreen !== null && (int)$stockScreen['quantity'] <= 0) {
+                throw new InvalidArgumentException('لا يمكن قبول الطلب: الكمية غير متوفرة في المخزون.');
+            }
+        }
+
         $conn = $this->connect();
         $conn->beginTransaction();
         try {

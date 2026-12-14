@@ -240,6 +240,18 @@ $tests = [
             $db->updateOrderStatus((int)$order['id'], ORDER_STATUS_CONFIRMED);
             assert_equals(3, $db->getScreen((int)$screen['id'])['quantity'], 'stock deducted once on re-confirm');
             assert_equals(2200, $db->getProfitStats()['total_realized_profit'], 'profit recorded once on re-confirm');
+
+            // out of stock: confirming another order must be refused
+            $db->adjustQuantity((int)$screen['id'], -10);
+            $order2 = $db->createOrder((int)$screen['id'], $screen['display_name'], $screen['quality'], $screen['price_dzd'], 5002, '0666000000', 'u2', 'U2', 'x');
+            $refused = false;
+            try {
+                $db->updateOrderStatus((int)$order2['id'], ORDER_STATUS_CONFIRMED);
+            } catch (InvalidArgumentException $e) {
+                $refused = true;
+            }
+            assert_equals(true, $refused, 'confirm refused when out of stock');
+            assert_equals(ORDER_STATUS_PENDING, $db->getOrder((int)$order2['id'])['status'], 'order stays pending');
         } finally {
             cleanup_temp_dir($dir);
         }
