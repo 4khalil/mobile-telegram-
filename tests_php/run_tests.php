@@ -202,7 +202,7 @@ $tests = [
         }
     },
 
-    'test_order_delivered_deducts_stock_and_records_sale' => static function (): void {
+    'test_order_confirmed_deducts_stock_and_records_sale' => static function (): void {
         [$dir, $db] = make_temp_db();
         try {
             $screen = $db->addScreen('Xiaomi', 'Note 12', 'AMOLED', 7200, 4, '', 5000);
@@ -217,13 +217,29 @@ $tests = [
                 'Mourad',
                 'سطيف'
             );
-            $updated = $db->updateOrderStatus((int)$order['id'], ORDER_STATUS_DELIVERED);
-            assert_equals(ORDER_STATUS_DELIVERED, $updated['status'], 'status updated to delivered');
-            assert_equals(3, $db->getScreen((int)$screen['id'])['quantity'], 'stock decremented on delivery');
+            $updated = $db->updateOrderStatus((int)$order['id'], ORDER_STATUS_CONFIRMED);
+            assert_equals(ORDER_STATUS_CONFIRMED, $updated['status'], 'status updated to confirmed');
+            assert_equals(3, $db->getScreen((int)$screen['id'])['quantity'], 'stock decremented on confirmation');
 
             $pstats = $db->getProfitStats();
             assert_equals(7200, $pstats['total_sales_revenue'], 'sale revenue recorded');
             assert_equals(2200, $pstats['total_realized_profit'], 'sale profit recorded');
+
+            // confirmed -> delivered must not count the sale twice
+            $db->updateOrderStatus((int)$order['id'], ORDER_STATUS_DELIVERED);
+            assert_equals(3, $db->getScreen((int)$screen['id'])['quantity'], 'no second deduction on delivery');
+            assert_equals(2200, $db->getProfitStats()['total_realized_profit'], 'profit not double counted');
+
+            // cancelling reverts stock and profit
+            $db->updateOrderStatus((int)$order['id'], ORDER_STATUS_CANCELLED);
+            assert_equals(4, $db->getScreen((int)$screen['id'])['quantity'], 'stock restored on cancel');
+            assert_equals(0, $db->getProfitStats()['total_realized_profit'], 'profit removed on cancel');
+
+            // re-confirming deducts again, exactly once
+            $db->updateOrderStatus((int)$order['id'], ORDER_STATUS_CONFIRMED);
+            $db->updateOrderStatus((int)$order['id'], ORDER_STATUS_CONFIRMED);
+            assert_equals(3, $db->getScreen((int)$screen['id'])['quantity'], 'stock deducted once on re-confirm');
+            assert_equals(2200, $db->getProfitStats()['total_realized_profit'], 'profit recorded once on re-confirm');
         } finally {
             cleanup_temp_dir($dir);
         }

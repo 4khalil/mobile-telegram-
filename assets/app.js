@@ -703,9 +703,7 @@
       renderStats(res.stats);
       renderProfitStats(res.profit_stats);
       await refreshOrders();
-      if (status === 'delivered') {
-        await Promise.all([refreshInventory(), refreshInvoicesAndProfits()]);
-      }
+      await Promise.all([refreshInventory(), refreshInvoicesAndProfits()]);
       showToast('تم تحديث حالة الطلب.', 'success');
     } catch (err) {
       showToast(err.message, 'error');

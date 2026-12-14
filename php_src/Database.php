@@ -147,6 +147,15 @@ class InventoryDatabase
             )
         ");
 
+        $salesCols = [];
+        foreach ($conn->query('PRAGMA table_info(sales)')->fetchAll() as $col) {
+            $salesCols[(string)$col['name']] = true;
+        }
+        if (!isset($salesCols['order_id'])) {
+            $conn->exec('ALTER TABLE sales ADD COLUMN order_id INTEGER');
+        }
+        $conn->exec('CREATE INDEX IF NOT EXISTS idx_sales_order_id ON sales (order_id)');
+
         // Extra tables for PHP web bot runtime, logs, and persistent conversation state
         $conn->exec("
             CREATE TABLE IF NOT EXISTS bot_logs (
@@ -851,28 +860,55 @@ class InventoryDatabase
         if ($existing === null) {
             return null;
         }
-        $stmt = $this->connect()->prepare('UPDATE orders SET status = ? WHERE id = ?');
-        $stmt->execute([$cleanStatus, $orderId]);
 
-        if ($cleanStatus === ORDER_STATUS_DELIVERED && $existing['status'] !== ORDER_STATUS_DELIVERED) {
-            $unitCost = 0;
-            if ($existing['screen_id'] !== null) {
-                $screen = $this->getScreen((int)$existing['screen_id']);
-                if ($screen !== null) {
-                    $unitCost = (int)$screen['cost_dzd'];
-                    if ((int)$screen['quantity'] > 0) {
-                        $this->adjustQuantity((int)$screen['id'], -1);
+        // A "committed" order (confirmed or delivered) has already taken one unit
+        // out of stock and recorded its profit.
+        $committed = [ORDER_STATUS_CONFIRMED, ORDER_STATUS_DELIVERED];
+        $wasCommitted = in_array($existing['status'], $committed, true);
+        $willBeCommitted = in_array($cleanStatus, $committed, true);
+
+        $conn = $this->connect();
+        $conn->beginTransaction();
+        try {
+            $stmt = $conn->prepare('UPDATE orders SET status = ? WHERE id = ?');
+            $stmt->execute([$cleanStatus, $orderId]);
+
+            if (!$wasCommitted && $willBeCommitted) {
+                $unitCost = 0;
+                if ($existing['screen_id'] !== null) {
+                    $screen = $this->getScreen((int)$existing['screen_id']);
+                    if ($screen !== null) {
+                        $unitCost = (int)$screen['cost_dzd'];
+                        if ((int)$screen['quantity'] > 0) {
+                            $this->adjustQuantity((int)$screen['id'], -1);
+                        }
                     }
                 }
+                $this->recordSale(
+                    $existing['screen_id'],
+                    (string)$existing['screen_name'],
+                    1,
+                    $unitCost,
+                    (int)$existing['price_dzd'],
+                    'order',
+                    null,
+                    $orderId
+                );
+            } elseif ($wasCommitted && !$willBeCommitted) {
+                // Cancelled or moved back to pending: undo the stock and profit.
+                $del = $conn->prepare('DELETE FROM sales WHERE order_id = ?');
+                $del->execute([$orderId]);
+                if ($del->rowCount() > 0 && $existing['screen_id'] !== null
+                    && $this->getScreen((int)$existing['screen_id']) !== null) {
+                    $this->adjustQuantity((int)$existing['screen_id'], 1);
+                }
             }
-            $this->recordSale(
-                $existing['screen_id'],
-                (string)$existing['screen_name'],
-                1,
-                $unitCost,
-                (int)$existing['price_dzd'],
-                'order'
-            );
+            $conn->commit();
+        } catch (Throwable $e) {
+            if ($conn->inTransaction()) {
+                $conn->rollBack();
+            }
+            throw $e;
         }
 
         return $this->getOrder($orderId);
@@ -959,7 +995,8 @@ class InventoryDatabase
         int $unitCostDzd,
         int $unitPriceDzd,
         string $source = 'direct',
-        ?int $invoiceId = null
+        ?int $invoiceId = null,
+        ?int $orderId = null
     ): array {
         if ($quantity <= 0) {
             throw new InvalidArgumentException('الكمية المباعة يجب أن تكون أكبر من صفر.');
@@ -972,9 +1009,9 @@ class InventoryDatabase
         $stmt = $conn->prepare("
             INSERT INTO sales (
                 screen_id, screen_name, quantity, unit_cost_dzd,
-                unit_price_dzd, profit_dzd, source, invoice_id
+                unit_price_dzd, profit_dzd, source, invoice_id, order_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ");
         $stmt->execute([
             $screenId,
@@ -985,6 +1022,7 @@ class InventoryDatabase
             $profit,
             trim($source) ?: 'direct',
             $invoiceId,
+            $orderId,
         ]);
         $row = $conn->prepare('SELECT * FROM sales WHERE id = ?');
         $row->execute([(int)$conn->lastInsertId()]);
