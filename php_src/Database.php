@@ -206,6 +206,52 @@ class InventoryDatabase
                 updated_at INTEGER NOT NULL DEFAULT 0
             )
         ");
+
+        $screenCols2 = [];
+        foreach ($conn->query('PRAGMA table_info(screens)')->fetchAll() as $col) {
+            $screenCols2[(string)$col['name']] = true;
+        }
+        if (!isset($screenCols2['image_path'])) {
+            $conn->exec("ALTER TABLE screens ADD COLUMN image_path TEXT NOT NULL DEFAULT ''");
+        }
+
+        $conn->exec("
+            CREATE TABLE IF NOT EXISTS debts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_name TEXT NOT NULL,
+                customer_phone TEXT NOT NULL DEFAULT '',
+                total_dzd INTEGER NOT NULL CHECK (total_dzd > 0),
+                note TEXT NOT NULL DEFAULT '',
+                screen_id INTEGER,
+                screen_name TEXT NOT NULL DEFAULT '',
+                quantity INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+            )
+        ");
+        $conn->exec("
+            CREATE TABLE IF NOT EXISTS debt_payments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                debt_id INTEGER NOT NULL,
+                amount_dzd INTEGER NOT NULL CHECK (amount_dzd > 0),
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                FOREIGN KEY (debt_id) REFERENCES debts(id) ON DELETE CASCADE
+            )
+        ");
+        $conn->exec("
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL,
+                details TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+            )
+        ");
+        $conn->exec("
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        ");
     }
 
     private static function validateScreenFields(
@@ -258,6 +304,8 @@ class InventoryDatabase
             'is_available' => $qty > 0,
             'display_name' => trim($brand . ' ' . $model),
             'profit_per_unit' => $price - $cost,
+            'image_path' => (string)($row['image_path'] ?? ''),
+            'code' => 'SCR-' . (int)$row['id'],
         ];
     }
 
@@ -452,6 +500,9 @@ class InventoryDatabase
             'welcome_message' => $data['welcome_message'] ?? $defaults['welcome_message'],
             'auto_start_bot' => ($data['auto_start_bot'] ?? '1') === '1',
             'admin_chat_id' => $data['admin_chat_id'] ?? $defaults['admin_chat_id'],
+            'low_stock_threshold' => max(0, (int)($data['low_stock_threshold'] ?? $defaults['low_stock_threshold'])),
+            'notify_customer' => ($data['notify_customer'] ?? '1') === '1',
+            'daily_backup' => ($data['daily_backup'] ?? '1') === '1',
         ];
     }
 
@@ -467,6 +518,9 @@ class InventoryDatabase
             'welcome_message' => trim((string)($settings['welcome_message'] ?? '')) ?: $defaults['welcome_message'],
             'auto_start_bot' => !empty($settings['auto_start_bot']) ? '1' : '0',
             'admin_chat_id' => trim((string)($settings['admin_chat_id'] ?? '')),
+            'low_stock_threshold' => (string)max(0, (int)($settings['low_stock_threshold'] ?? $defaults['low_stock_threshold'])),
+            'notify_customer' => !empty($settings['notify_customer']) ? '1' : '0',
+            'daily_backup' => !empty($settings['daily_backup']) ? '1' : '0',
         ];
 
         $conn = $this->connect();
@@ -1387,5 +1441,360 @@ class InventoryDatabase
     public function requestBotStop(): void
     {
         $this->connect()->exec('UPDATE bot_runtime SET stop_requested = 1 WHERE id = 1');
+    }
+
+    // --- Meta key/value store (internal state such as alert flags) ---
+
+    public function getMeta(string $key, string $default = ''): string
+    {
+        $stmt = $this->connect()->prepare('SELECT value FROM meta WHERE key = ?');
+        $stmt->execute([$key]);
+        $v = $stmt->fetchColumn();
+        return $v === false ? $default : (string)$v;
+    }
+
+    public function setMeta(string $key, string $value): void
+    {
+        $stmt = $this->connect()->prepare(
+            'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+        );
+        $stmt->execute([$key, $value]);
+    }
+
+    // --- Screen images & codes ---
+
+    public function setScreenImage(int $screenId, string $relativePath): array
+    {
+        $stmt = $this->connect()->prepare('UPDATE screens SET image_path = ? WHERE id = ?');
+        $stmt->execute([$relativePath, $screenId]);
+        if ($stmt->rowCount() === 0) {
+            throw new RuntimeException("الشاشة رقم {$screenId} غير موجودة.");
+        }
+        $row = $this->getScreen($screenId);
+        assert($row !== null);
+        return $row;
+    }
+
+    /** Accepts "SCR-12", "scr12" or "12" (as scanned from a label) and returns the screen id. */
+    public static function parseScreenCode(string $code): ?int
+    {
+        if (preg_match('/^\s*(?:SCR[-_ ]?)?(\d{1,9})\s*$/i', $code, $m)) {
+            return (int)$m[1];
+        }
+        return null;
+    }
+
+    // --- Low stock ---
+
+    public function listLowStock(int $threshold): array
+    {
+        $stmt = $this->connect()->prepare('SELECT * FROM screens WHERE quantity <= ? ORDER BY quantity ASC, brand, model');
+        $stmt->execute([max(0, $threshold)]);
+        return array_map([self::class, 'rowToScreen'], $stmt->fetchAll());
+    }
+
+    // --- Debts (credit sales) ---
+
+    private function debtSelectSql(): string
+    {
+        return "SELECT d.*, COALESCE((SELECT SUM(amount_dzd) FROM debt_payments p WHERE p.debt_id = d.id), 0) AS paid_dzd
+                FROM debts d";
+    }
+
+    private static function rowToDebt(array $row): array
+    {
+        $total = (int)$row['total_dzd'];
+        $paid = (int)$row['paid_dzd'];
+        return [
+            'id' => (int)$row['id'],
+            'customer_name' => (string)$row['customer_name'],
+            'customer_phone' => (string)$row['customer_phone'],
+            'total_dzd' => $total,
+            'paid_dzd' => $paid,
+            'remaining_dzd' => max(0, $total - $paid),
+            'is_settled' => $paid >= $total,
+            'note' => (string)$row['note'],
+            'screen_id' => $row['screen_id'] !== null ? (int)$row['screen_id'] : null,
+            'screen_name' => (string)$row['screen_name'],
+            'quantity' => (int)$row['quantity'],
+            'created_at' => (string)$row['created_at'],
+        ];
+    }
+
+    public function getDebt(int $debtId): ?array
+    {
+        $stmt = $this->connect()->prepare($this->debtSelectSql() . ' WHERE d.id = ?');
+        $stmt->execute([$debtId]);
+        $row = $stmt->fetch();
+        return $row ? self::rowToDebt($row) : null;
+    }
+
+    public function listDebts(bool $onlyOpen = false): array
+    {
+        $rows = $this->connect()->query($this->debtSelectSql() . ' ORDER BY d.id DESC')->fetchAll();
+        $debts = array_map([self::class, 'rowToDebt'], $rows);
+        if ($onlyOpen) {
+            $debts = array_values(array_filter($debts, static fn(array $d): bool => !$d['is_settled']));
+        }
+        return $debts;
+    }
+
+    public function listDebtPayments(int $debtId): array
+    {
+        $stmt = $this->connect()->prepare('SELECT * FROM debt_payments WHERE debt_id = ? ORDER BY id DESC');
+        $stmt->execute([$debtId]);
+        return array_map(static fn(array $r): array => [
+            'id' => (int)$r['id'],
+            'debt_id' => (int)$r['debt_id'],
+            'amount_dzd' => (int)$r['amount_dzd'],
+            'created_at' => (string)$r['created_at'],
+        ], $stmt->fetchAll());
+    }
+
+    public function getDebtStats(): array
+    {
+        $open = 0;
+        $customers = [];
+        foreach ($this->listDebts(true) as $d) {
+            $open += $d['remaining_dzd'];
+            $customers[mb_strtolower($d['customer_name'], 'UTF-8') . '|' . $d['customer_phone']] = true;
+        }
+        return ['total_outstanding_dzd' => $open, 'open_customers' => count($customers)];
+    }
+
+    /**
+     * Records a credit sale / debt. When a screen is given, stock is deducted and
+     * the sale (with profit) is recorded; $totalDzd is the full price for all units.
+     */
+    public function createDebt(
+        string $customerName,
+        string $customerPhone,
+        int $totalDzd,
+        int $paidDzd = 0,
+        string $note = '',
+        ?int $screenId = null,
+        int $quantity = 1
+    ): array {
+        $name = trim($customerName);
+        if ($name === '') {
+            throw new InvalidArgumentException('يرجى إدخال اسم الزبون.');
+        }
+        if ($totalDzd <= 0) {
+            throw new InvalidArgumentException('المبلغ الإجمالي يجب أن يكون أكبر من صفر.');
+        }
+        if ($paidDzd < 0 || $paidDzd > $totalDzd) {
+            throw new InvalidArgumentException('المبلغ المدفوع غير صالح.');
+        }
+        if ($quantity <= 0) {
+            throw new InvalidArgumentException('الكمية يجب أن تكون أكبر من صفر.');
+        }
+
+        $screen = null;
+        if ($screenId !== null && $screenId > 0) {
+            $screen = $this->getScreen($screenId);
+            if ($screen === null) {
+                throw new InvalidArgumentException('الشاشة المحددة غير موجودة.');
+            }
+            if ((int)$screen['quantity'] < $quantity) {
+                throw new InvalidArgumentException('الكمية المطلوبة غير متوفرة في المخزون.');
+            }
+        }
+
+        $conn = $this->connect();
+        $conn->beginTransaction();
+        try {
+            $stmt = $conn->prepare("
+                INSERT INTO debts (customer_name, customer_phone, total_dzd, note, screen_id, screen_name, quantity)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            ");
+            $stmt->execute([
+                $name,
+                trim($customerPhone),
+                $totalDzd,
+                trim($note),
+                $screen !== null ? (int)$screen['id'] : null,
+                $screen !== null ? (string)$screen['display_name'] : '',
+                $quantity,
+            ]);
+            $debtId = (int)$conn->lastInsertId();
+
+            if ($screen !== null) {
+                $this->adjustQuantity((int)$screen['id'], -$quantity);
+                $this->recordSale(
+                    (int)$screen['id'],
+                    (string)$screen['display_name'],
+                    $quantity,
+                    (int)$screen['cost_dzd'],
+                    intdiv($totalDzd, $quantity),
+                    'credit'
+                );
+            }
+            if ($paidDzd > 0) {
+                $conn->prepare('INSERT INTO debt_payments (debt_id, amount_dzd) VALUES (?, ?)')
+                    ->execute([$debtId, $paidDzd]);
+            }
+            $conn->commit();
+        } catch (Throwable $e) {
+            if ($conn->inTransaction()) {
+                $conn->rollBack();
+            }
+            throw $e;
+        }
+        $debt = $this->getDebt($debtId);
+        assert($debt !== null);
+        return $debt;
+    }
+
+    public function addDebtPayment(int $debtId, int $amountDzd): array
+    {
+        $debt = $this->getDebt($debtId);
+        if ($debt === null) {
+            throw new RuntimeException('الدين غير موجود.');
+        }
+        if ($amountDzd <= 0) {
+            throw new InvalidArgumentException('مبلغ الدفعة يجب أن يكون أكبر من صفر.');
+        }
+        if ($amountDzd > $debt['remaining_dzd']) {
+            throw new InvalidArgumentException('المبلغ أكبر من المتبقي على الزبون (' . $debt['remaining_dzd'] . ').');
+        }
+        $this->connect()->prepare('INSERT INTO debt_payments (debt_id, amount_dzd) VALUES (?, ?)')
+            ->execute([$debtId, $amountDzd]);
+        $updated = $this->getDebt($debtId);
+        assert($updated !== null);
+        return $updated;
+    }
+
+    public function deleteDebt(int $debtId): bool
+    {
+        $stmt = $this->connect()->prepare('DELETE FROM debts WHERE id = ?');
+        $stmt->execute([$debtId]);
+        return $stmt->rowCount() > 0;
+    }
+
+    // --- Audit log ---
+
+    public function addAudit(string $username, string $action, string $details = ''): void
+    {
+        $stmt = $this->connect()->prepare('INSERT INTO audit_log (username, action, details) VALUES (?, ?, ?)');
+        $stmt->execute([$username, $action, mb_substr($details, 0, 1000, 'UTF-8')]);
+        $this->connect()->exec('DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - 5000');
+    }
+
+    public function listAudit(int $limit = 200): array
+    {
+        $stmt = $this->connect()->prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT ?');
+        $stmt->bindValue(1, max(1, min(1000, $limit)), PDO::PARAM_INT);
+        $stmt->execute();
+        return array_map(static fn(array $r): array => [
+            'id' => (int)$r['id'],
+            'username' => (string)$r['username'],
+            'action' => (string)$r['action'],
+            'details' => (string)$r['details'],
+            'created_at' => (string)$r['created_at'],
+        ], $stmt->fetchAll());
+    }
+
+    // --- Reports ---
+
+    /** Daily revenue/profit series for the last $days days (inclusive of today), plus top sellers. */
+    public function getProfitReport(int $days = 30): array
+    {
+        $days = max(1, min(366, $days));
+        $conn = $this->connect();
+        $since = date('Y-m-d', strtotime('-' . ($days - 1) . ' days'));
+
+        $stmt = $conn->prepare("
+            SELECT date(created_at) AS d,
+                   COALESCE(SUM(unit_price_dzd * quantity), 0) AS revenue,
+                   COALESCE(SUM(profit_dzd), 0) AS profit,
+                   COALESCE(SUM(quantity), 0) AS units
+            FROM sales WHERE date(created_at) >= ?
+            GROUP BY date(created_at)
+        ");
+        $stmt->execute([$since]);
+        $byDay = [];
+        foreach ($stmt->fetchAll() as $r) {
+            $byDay[(string)$r['d']] = $r;
+        }
+
+        $series = [];
+        $totRevenue = $totProfit = $totUnits = 0;
+        for ($i = $days - 1; $i >= 0; $i--) {
+            $d = date('Y-m-d', strtotime("-{$i} days"));
+            $r = $byDay[$d] ?? null;
+            $rev = $r ? (int)$r['revenue'] : 0;
+            $pro = $r ? (int)$r['profit'] : 0;
+            $uni = $r ? (int)$r['units'] : 0;
+            $series[] = ['date' => $d, 'revenue_dzd' => $rev, 'profit_dzd' => $pro, 'units' => $uni];
+            $totRevenue += $rev;
+            $totProfit += $pro;
+            $totUnits += $uni;
+        }
+
+        $top = $conn->prepare("
+            SELECT screen_name,
+                   SUM(quantity) AS units,
+                   SUM(unit_price_dzd * quantity) AS revenue,
+                   SUM(profit_dzd) AS profit
+            FROM sales WHERE date(created_at) >= ?
+            GROUP BY screen_name ORDER BY units DESC, profit DESC LIMIT 10
+        ");
+        $top->execute([$since]);
+
+        return [
+            'days' => $days,
+            'from' => $since,
+            'series' => $series,
+            'totals' => ['revenue_dzd' => $totRevenue, 'profit_dzd' => $totProfit, 'units' => $totUnits],
+            'top_screens' => array_map(static fn(array $r): array => [
+                'screen_name' => (string)$r['screen_name'],
+                'units' => (int)$r['units'],
+                'revenue_dzd' => (int)$r['revenue'],
+                'profit_dzd' => (int)$r['profit'],
+            ], $top->fetchAll()),
+        ];
+    }
+
+    /** Returns [filename, header[], rows[][]] for CSV export. */
+    public function getExportTable(string $type): array
+    {
+        $conn = $this->connect();
+        switch ($type) {
+            case 'inventory':
+                $rows = $conn->query('SELECT id, brand, model, quality, price_dzd, cost_dzd, quantity, notes, updated_at FROM screens ORDER BY brand, model')->fetchAll(PDO::FETCH_NUM);
+                return ['inventory', ['ID', 'الماركة', 'الموديل', 'الجودة', 'سعر البيع', 'سعر الشراء', 'الكمية', 'ملاحظات', 'آخر تحديث'], $rows];
+            case 'sales':
+                $rows = $conn->query('SELECT id, created_at, screen_name, quantity, unit_cost_dzd, unit_price_dzd, profit_dzd, source FROM sales ORDER BY id DESC')->fetchAll(PDO::FETCH_NUM);
+                return ['sales', ['ID', 'التاريخ', 'الشاشة', 'الكمية', 'سعر الشراء', 'سعر البيع', 'الفائدة', 'المصدر'], $rows];
+            case 'orders':
+                $rows = $conn->query('SELECT id, created_at, screen_name, price_dzd, customer_name, customer_phone, customer_address, status FROM orders ORDER BY id DESC')->fetchAll(PDO::FETCH_NUM);
+                return ['orders', ['ID', 'التاريخ', 'الشاشة', 'السعر', 'الزبون', 'الهاتف', 'العنوان', 'الحالة'], $rows];
+            case 'debts':
+                $rows = array_map(static fn(array $d): array => [
+                    $d['id'], $d['created_at'], $d['customer_name'], $d['customer_phone'], $d['screen_name'],
+                    $d['total_dzd'], $d['paid_dzd'], $d['remaining_dzd'], $d['note'],
+                ], $this->listDebts());
+                return ['debts', ['ID', 'التاريخ', 'الزبون', 'الهاتف', 'الشاشة', 'الإجمالي', 'المدفوع', 'المتبقي', 'ملاحظة'], $rows];
+        }
+        throw new InvalidArgumentException('نوع التصدير غير معروف.');
+    }
+
+    // --- Backup ---
+
+    /** Writes a consistent copy of the database to $targetPath and returns the path. */
+    public function createBackupFile(?string $targetPath = null): string
+    {
+        $target = $targetPath ?? (sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'screenshop-backup-' . date('Y-m-d-His') . '.db');
+        if (is_file($target)) {
+            unlink($target);
+        }
+        try {
+            $this->connect()->exec('VACUUM INTO ' . $this->connect()->quote($target));
+        } catch (Throwable $e) {
+            if (!copy($this->dbPath, $target)) {
+                throw new RuntimeException('تعذر إنشاء النسخة الاحتياطية.');
+            }
+        }
+        return $target;
     }
 }

@@ -646,3 +646,29 @@ tbody tr.selected-row {
     display: none !important;
   }
 }
+
+/* --- Roles --- */
+.role-staff .admin-only { display: none !important; }
+
+/* --- Low stock banner --- */
+.low-stock-banner {
+  background: #fff7ed; border: 1px solid #fdba74; color: #9a3412;
+  border-radius: 8px; padding: 10px 14px; margin: 10px 0; font-size: 13px; line-height: 1.8;
+}
+.low-stock-banner[hidden] { display: none; }
+
+/* --- Thumbnails --- */
+.screen-thumb {
+  width: 34px; height: 34px; object-fit: cover; border-radius: 6px;
+  vertical-align: middle; margin-inline-end: 8px; border: 1px solid var(--border);
+}
+
+/* --- Reports chart --- */
+.report-chart { overflow-x: auto; }
+.report-chart svg { width: 100%; min-width: 520px; height: 220px; display: block; }
+.report-legend { font-size: 12px; color: var(--text-muted); margin-top: 6px; display: flex; gap: 14px; }
+.report-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-inline-end: 4px; }
+
+/* --- Scan modal --- */
+.scan-video { width: 100%; max-height: 260px; background: #000; border-radius: 8px; margin-bottom: 10px; }
+.scan-video[hidden] { display: none; }

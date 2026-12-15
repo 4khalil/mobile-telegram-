@@ -247,3 +247,17 @@ function app_environment_report(InventoryDatabase $db, BotProcessManager $botMgr
         'cron_command' => "{$phpCli} \"{$workerPath}\" --once",
     ];
 }
+
+
+function app_uploads_dir(): string
+{
+    $dir = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'uploads';
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0775, true);
+    }
+    $guard = $dir . DIRECTORY_SEPARATOR . '.htaccess';
+    if (!is_file($guard)) {
+        @file_put_contents($guard, "php_flag engine off\nRemoveHandler .php .phtml\n<FilesMatch \"\\.(php|phtml|phar)$\">\n  Require all denied\n</FilesMatch>\n");
+    }
+    return $dir;
+}

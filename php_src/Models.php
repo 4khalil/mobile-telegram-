@@ -65,5 +65,8 @@ function default_settings(): array
         'welcome_message' => DEFAULT_WELCOME_MESSAGE,
         'auto_start_bot' => true,
         'admin_chat_id' => '',
+        'low_stock_threshold' => 2,
+        'notify_customer' => true,
+        'daily_backup' => true,
     ];
 }

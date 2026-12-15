@@ -44,12 +44,32 @@ class TelegramService
             throw new TelegramApiException('تعذر تهيئة اتصال cURL.');
         }
 
-        $payload = json_encode($params, JSON_UNESCAPED_UNICODE);
+        $hasFile = false;
+        foreach ($params as $v) {
+            if ($v instanceof CURLFile) {
+                $hasFile = true;
+                break;
+            }
+        }
+        if ($hasFile) {
+            // File uploads need multipart/form-data; nested values must be JSON strings.
+            $fields = [];
+            foreach ($params as $k => $v) {
+                $fields[$k] = is_array($v) ? json_encode($v, JSON_UNESCAPED_UNICODE) : $v;
+            }
+            $headers = [];
+            $body = $fields;
+            $timeout = max($timeout, 60);
+        } else {
+            $payload = json_encode($params, JSON_UNESCAPED_UNICODE);
+            $headers = ['Content-Type: application/json; charset=utf-8'];
+            $body = $payload === false ? '{}' : $payload;
+        }
         $curlOpts = [
             CURLOPT_POST => true,
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => ['Content-Type: application/json; charset=utf-8'],
-            CURLOPT_POSTFIELDS => $payload === false ? '{}' : $payload,
+            CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_POSTFIELDS => $body,
             CURLOPT_CONNECTTIMEOUT => 10,
             CURLOPT_TIMEOUT => $timeout,
         ];
@@ -630,6 +650,11 @@ class TelegramService
             return;
         }
 
+        if (str_starts_with($data, 'adm_ok:') || str_starts_with($data, 'adm_no:')) {
+            $this->handleAdminOrderDecision($token, $cbQuery, $settings, $data);
+            return;
+        }
+
         if (str_starts_with($data, 'order:')) {
             $rawId = substr($data, 6);
             if (ctype_digit($rawId)) {
@@ -763,6 +788,8 @@ class TelegramService
             'step' => 'phone',
             'phone' => '',
         ]);
+
+        $this->sendScreenPhoto($token, $chatId, $item);
 
         $priceStr = escape_html(format_price((int)$item['price_dzd'], (string)$settings['currency']));
         $quality = (string)$item['quality'];
@@ -911,9 +938,250 @@ class TelegramService
                 'chat_id' => $settings['admin_chat_id'],
                 'text' => implode("\n", $lines),
                 'parse_mode' => 'HTML',
+                'reply_markup' => ['inline_keyboard' => [[
+                    ['text' => '✅ قبول', 'callback_data' => 'adm_ok:' . (int)$order['id']],
+                    ['text' => '❌ رفض', 'callback_data' => 'adm_no:' . (int)$order['id']],
+                ]]],
             ]);
         } catch (TelegramApiException $e) {
             $this->db->addLog("⚠️ تعذر إرسال إشعار الطلب للمدير: {$e->getMessage()}");
+        }
+    }
+    // --- Admin order decisions, customer notices, low stock, backups, photos ---
+
+    private function isAdminUser(?array $user, array $settings): bool
+    {
+        $adminId = trim((string)($settings['admin_chat_id'] ?? ''));
+        return $adminId !== '' && $user !== null && (string)($user['id'] ?? '') === $adminId;
+    }
+
+    private function handleAdminOrderDecision(string $token, array $cbQuery, array $settings, string $data): void
+    {
+        $user = $cbQuery['from'] ?? null;
+        $chatId = $cbQuery['message']['chat']['id'] ?? ($user['id'] ?? null);
+        if ($chatId === null) {
+            return;
+        }
+        if (!$this->isAdminUser($user, $settings)) {
+            $this->db->addLog('⚠️ محاولة غير مصرح بها لمعالجة طلب عبر تيليجرام.');
+            return;
+        }
+
+        $accept = str_starts_with($data, 'adm_ok:');
+        $orderId = (int)substr($data, 7);
+        $order = $this->db->getOrder($orderId);
+        $messageId = $cbQuery['message']['message_id'] ?? null;
+
+        $reply = static function (TelegramService $self, string $token, $chatId, string $text): void {
+            try {
+                $self->apiRequest($token, 'sendMessage', ['chat_id' => $chatId, 'text' => $text]);
+            } catch (TelegramApiException) {
+            }
+        };
+
+        if ($order === null) {
+            $reply($this, $token, $chatId, "⚠️ الطلب #{$orderId} غير موجود.");
+            return;
+        }
+        if ($order['status'] !== ORDER_STATUS_PENDING) {
+            $label = ORDER_STATUS_LABELS[$order['status']] ?? $order['status'];
+            $reply($this, $token, $chatId, "ℹ️ الطلب #{$orderId} تمت معالجته مسبقاً ({$label}).");
+            return;
+        }
+
+        try {
+            $updated = $this->db->updateOrderStatus(
+                $orderId,
+                $accept ? ORDER_STATUS_CONFIRMED : ORDER_STATUS_CANCELLED
+            );
+        } catch (InvalidArgumentException $e) {
+            $reply($this, $token, $chatId, '⚠️ ' . $e->getMessage());
+            return;
+        }
+        if ($updated === null) {
+            return;
+        }
+
+        if ($messageId !== null) {
+            try {
+                $this->apiRequest($token, 'editMessageReplyMarkup', [
+                    'chat_id' => $chatId,
+                    'message_id' => $messageId,
+                    'reply_markup' => ['inline_keyboard' => []],
+                ]);
+            } catch (TelegramApiException) {
+            }
+        }
+        $reply($this, $token, $chatId, $accept
+            ? "✅ تم قبول الطلب #{$orderId} وخصم القطعة من المخزون."
+            : "❌ تم رفض الطلب #{$orderId}.");
+        $this->db->addAudit('telegram:' . (string)($user['id'] ?? ''), $accept ? 'order_accept' : 'order_reject', "طلب #{$orderId}");
+        $this->notifyCustomerOrderStatus($updated);
+        $this->checkLowStock($updated['screen_id'] !== null ? (int)$updated['screen_id'] : null);
+    }
+
+    public function notifyCustomerOrderStatus(array $order): bool
+    {
+        $settings = $this->db->loadSettings();
+        $token = (string)$settings['bot_token'];
+        if ($token === '' || empty($settings['notify_customer']) || empty($order['customer_chat_id'])) {
+            return false;
+        }
+        $name = escape_html((string)$order['screen_name']);
+        $id = (int)$order['id'];
+        switch ($order['status']) {
+            case ORDER_STATUS_CONFIRMED:
+                $text = "✅ <b>تم قبول طلبك #{$id}</b>\n📱 {$name}\nسنتواصل معك قريباً لترتيب التسليم.";
+                break;
+            case ORDER_STATUS_DELIVERED:
+                $text = "📦 <b>تم تسليم طلبك #{$id}</b>\n📱 {$name}\nشكراً لثقتك بنا! 🙏";
+                break;
+            case ORDER_STATUS_CANCELLED:
+                $text = "❌ <b>نأسف، تم إلغاء طلبك #{$id}</b>\n📱 {$name}\nيمكنك التواصل معنا لمزيد من التفاصيل.";
+                break;
+            default:
+                return false;
+        }
+        try {
+            $this->apiRequest($token, 'sendMessage', [
+                'chat_id' => (int)$order['customer_chat_id'],
+                'text' => $text,
+                'parse_mode' => 'HTML',
+            ]);
+            return true;
+        } catch (TelegramApiException $e) {
+            $this->db->addLog("⚠️ تعذر إشعار الزبون بالطلب #{$id}: {$e->getMessage()}");
+            return false;
+        }
+    }
+
+    /**
+     * Alerts the admin once when a screen drops to/below the threshold; re-arms when restocked.
+     * Pass a screen id to check only that screen, or null to scan everything.
+     * Returns the number of screens included in the alert.
+     */
+    public function checkLowStock(?int $onlyScreenId = null): int
+    {
+        $settings = $this->db->loadSettings();
+        $token = (string)$settings['bot_token'];
+        $adminId = trim((string)$settings['admin_chat_id']);
+        if ($token === '' || $adminId === '') {
+            return 0;
+        }
+        $threshold = (int)$settings['low_stock_threshold'];
+        $low = $this->db->listLowStock($threshold);
+
+        $alerted = json_decode($this->db->getMeta('low_stock_alerted', '[]'), true);
+        $alerted = is_array($alerted) ? array_map('intval', $alerted) : [];
+
+        $lowIds = array_map(static fn(array $r): int => (int)$r['id'], $low);
+        $stillAlerted = array_values(array_intersect($alerted, $lowIds)); // re-arm restocked ones
+
+        $fresh = array_values(array_filter($low, static function (array $r) use ($stillAlerted, $onlyScreenId): bool {
+            if (in_array((int)$r['id'], $stillAlerted, true)) {
+                return false;
+            }
+            return $onlyScreenId === null || (int)$r['id'] === $onlyScreenId;
+        }));
+
+        if (empty($fresh)) {
+            $this->db->setMeta('low_stock_alerted', json_encode($stillAlerted));
+            return 0;
+        }
+
+        $lines = ['⚠️ <b>تنبيه نفاد المخزون</b>', ''];
+        foreach ($fresh as $r) {
+            $qty = (int)$r['quantity'];
+            $lines[] = ($qty === 0 ? '🔴' : '🟠') . ' ' . escape_html((string)$r['display_name'])
+                . ' — ' . ($qty === 0 ? '<b>نفدت</b>' : "المتبقي: <b>{$qty}</b>");
+        }
+        try {
+            $this->apiRequest($token, 'sendMessage', [
+                'chat_id' => $adminId,
+                'text' => implode("\n", $lines),
+                'parse_mode' => 'HTML',
+            ]);
+        } catch (TelegramApiException $e) {
+            $this->db->addLog("⚠️ تعذر إرسال تنبيه المخزون: {$e->getMessage()}");
+            return 0;
+        }
+        foreach ($fresh as $r) {
+            $stillAlerted[] = (int)$r['id'];
+        }
+        $this->db->setMeta('low_stock_alerted', json_encode(array_values(array_unique($stillAlerted))));
+        return count($fresh);
+    }
+
+    /** Sends the database file to the admin chat. */
+    public function sendBackup(): bool
+    {
+        $settings = $this->db->loadSettings();
+        $token = (string)$settings['bot_token'];
+        $adminId = trim((string)$settings['admin_chat_id']);
+        if ($token === '' || $adminId === '') {
+            throw new TelegramApiException('يجب ضبط توكن البوت ومعرّف المدير (Admin Chat ID) أولاً.');
+        }
+        $file = $this->db->createBackupFile();
+        try {
+            $this->apiRequest($token, 'sendDocument', [
+                'chat_id' => $adminId,
+                'document' => new CURLFile($file, 'application/octet-stream', 'inventory-' . date('Y-m-d') . '.db'),
+                'caption' => '💾 نسخة احتياطية — ' . date('Y-m-d H:i'),
+            ]);
+        } finally {
+            if (is_file($file)) {
+                unlink($file);
+            }
+        }
+        $this->db->setMeta('last_backup_date', date('Y-m-d'));
+        $this->db->addLog('💾 تم إرسال نسخة احتياطية إلى المدير.');
+        return true;
+    }
+
+    public function runDailyBackupIfDue(): bool
+    {
+        $settings = $this->db->loadSettings();
+        if (empty($settings['daily_backup']) || $this->db->getMeta('last_backup_date') === date('Y-m-d')) {
+            return false;
+        }
+        try {
+            return $this->sendBackup();
+        } catch (Throwable $e) {
+            $this->db->addLog('⚠️ فشل النسخ الاحتياطي التلقائي: ' . $e->getMessage());
+            // Avoid retrying on every tick; try again tomorrow.
+            $this->db->setMeta('last_backup_date', date('Y-m-d'));
+            return false;
+        }
+    }
+
+    public function runPeriodicTasks(): void
+    {
+        try {
+            $this->checkLowStock();
+        } catch (Throwable $e) {
+            $this->db->addLog('⚠️ خطأ في فحص المخزون: ' . $e->getMessage());
+        }
+        $this->runDailyBackupIfDue();
+    }
+
+    private function sendScreenPhoto(string $token, int $chatId, array $item): void
+    {
+        $rel = (string)($item['image_path'] ?? '');
+        if ($rel === '') {
+            return;
+        }
+        $abs = app_uploads_dir() . DIRECTORY_SEPARATOR . basename($rel);
+        if (!is_file($abs)) {
+            return;
+        }
+        try {
+            $this->apiRequest($token, 'sendPhoto', [
+                'chat_id' => $chatId,
+                'photo' => new CURLFile($abs),
+                'caption' => (string)$item['display_name'],
+            ]);
+        } catch (TelegramApiException $e) {
+            $this->db->addLog("⚠️ تعذر إرسال صورة الشاشة: {$e->getMessage()}");
         }
     }
 }

@@ -31,6 +31,11 @@
     viewingInvoiceId: null,
     invoiceLines: [],
     lastPendingCount: null,
+    isAdmin: true,
+    debts: [],
+    lowStock: [],
+    scanStream: null,
+    scanTimer: null,
     autoStartTried: false,
   };
 
@@ -90,7 +95,7 @@
       body: JSON.stringify(body),
     });
     const data = await res.json();
-    if (res.status === 401 || res.status === 403 || data.auth_required) {
+    if (res.status === 401 || data.auth_required) {
       window.location.href = 'login.php';
       throw new Error(data.error || 'يلزم تسجيل الدخول');
     }
@@ -135,6 +140,7 @@
       document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
       btn.classList.add('active');
       $(`tab-${target}`).classList.add('active');
+      onTabActivated(target);
     });
   });
 
@@ -181,10 +187,13 @@
   function renderInventoryTable() {
     const tbody = $('inventory-tbody');
     if (!state.screens.length) {
+      renderLowStockBanner();
       tbody.innerHTML = '<tr><td colspan="9" class="text-center" style="color:var(--text-muted); padding:24px;">لا توجد شاشات مطابقة للبحث حالياً.</td></tr>';
       return;
     }
 
+    renderLowStockBanner();
+    renderDebtScreenOptions();
     tbody.innerHTML = state.screens
       .map((item) => {
         const selected = item.id === state.selectedScreenId ? 'selected-row' : '';
@@ -194,7 +203,7 @@
         return `
           <tr class="${selected}" data-screen-id="${item.id}">
             <td class="text-center">${item.id}</td>
-            <td><strong>${escapeHtml(item.brand)}</strong></td>
+            <td>${item.image_path ? `<img class="screen-thumb" src="${escapeHtml(item.image_path)}" alt="" loading="lazy" />` : ''}<strong>${escapeHtml(item.brand)}</strong></td>
             <td>${escapeHtml(item.model)}</td>
             <td>${escapeHtml(item.quality)}</td>
             <td class="text-center nowrap"><strong>${escapeHtml(formatPrice(item.price_dzd))}</strong></td>
@@ -206,15 +215,49 @@
                 <button type="button" class="btn btn-sm btn-warning" data-row-sell="${item.id}" title="بيع قطعة (-1)">-1</button>
                 <button type="button" class="btn btn-sm btn-secondary" data-row-restock="${item.id}" title="زيادة قطعة (+1)">+1</button>
                 <button type="button" class="btn btn-sm" data-row-edit="${item.id}" title="تعديل">✏️</button>
-                <button type="button" class="btn btn-sm" data-row-pub="${item.id}" title="نشر في القناة">📢</button>
-                <button type="button" class="btn btn-sm btn-success" data-row-bcast="${item.id}" title="إرسال للمشتركين">📣</button>
-                <button type="button" class="btn btn-sm btn-danger" data-row-del="${item.id}" title="حذف">🗑</button>
+                <button type="button" class="btn btn-sm" data-row-img="${item.id}" title="صورة الشاشة">🖼</button>
+                <button type="button" class="btn btn-sm" data-row-label="${item.id}" title="ملصق QR">🏷</button>
+                <button type="button" class="btn btn-sm admin-only" data-row-pub="${item.id}" title="نشر في القناة">📢</button>
+                <button type="button" class="btn btn-sm btn-success admin-only" data-row-bcast="${item.id}" title="إرسال للمشتركين">📣</button>
+                <button type="button" class="btn btn-sm btn-danger admin-only" data-row-del="${item.id}" title="حذف">🗑</button>
               </div>
             </td>
           </tr>
         `;
       })
       .join('');
+  }
+
+  function renderLowStockBanner() {
+    const box = $('low-stock-banner');
+    if (!box) return;
+    const thr = Number(state.settings.low_stock_threshold ?? 2);
+    const unfiltered = !$('inv-search').value && !$('inv-brand-filter').value && !$('inv-only-avail').checked;
+    if (unfiltered) {
+      state.lowStock = state.screens.filter((s) => Number(s.quantity) <= thr);
+    }
+    if (!state.lowStock.length) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    const items = state.lowStock
+      .slice(0, 12)
+      .map((s) => `${Number(s.quantity) === 0 ? '🔴' : '🟠'} ${escapeHtml(s.display_name)} (${Number(s.quantity) === 0 ? 'نفدت' : s.quantity})`)
+      .join(' &nbsp;•&nbsp; ');
+    box.innerHTML = `⚠️ <strong>مخزون منخفض (${state.lowStock.length}):</strong> ${items}`;
+    box.hidden = false;
+  }
+
+  function renderDebtScreenOptions() {
+    const sel = $('debt-screen');
+    if (!sel) return;
+    const current = sel.value;
+    sel.innerHTML = '<option value="">— دين بدون شاشة —</option>' + state.screens
+      .filter((s) => Number(s.quantity) > 0)
+      .map((s) => `<option value="${s.id}">${escapeHtml(s.display_name)} — ${escapeHtml(s.quality)} (${s.quantity})</option>`)
+      .join('');
+    sel.value = current;
   }
 
   function renderPendingOrdersBadge(count) {
@@ -358,6 +401,9 @@
     $('set-currency').value = s.currency || 'دج';
     $('set-welcome-msg').value = s.welcome_message || '';
     $('set-auto-start').checked = !!s.auto_start_bot;
+    $('set-low-stock').value = s.low_stock_threshold ?? 2;
+    $('set-notify-customer').checked = s.notify_customer !== false;
+    $('set-daily-backup').checked = s.daily_backup !== false;
     $('header-shop-name').textContent = `نظام إدارة وبيع شاشات الهواتف — ${s.shop_name || 'متجر شاشات الهواتف'}`;
     document.title = `نظام إدارة وبيع شاشات الهواتف — ${s.shop_name || 'متجر شاشات الهواتف'}`;
   }
@@ -452,6 +498,8 @@
       invoice_type: $('invoice-type-filter').value,
     });
     state.constants = data.constants || state.constants;
+    state.isAdmin = ((data.auth && data.auth.current_user && data.auth.current_user.role) || 'admin') !== 'staff';
+    document.body.classList.toggle('role-staff', !state.isAdmin);
     populateDatalists();
     renderSettingsForm(data.settings);
     renderAuthAndUsers(data.auth, data.users || []);
@@ -467,6 +515,9 @@
     state.orders = data.orders || [];
     state.invoices = data.invoices || [];
     state.sales = data.sales || [];
+    state.debts = data.debts || [];
+    renderDebts(data.debt_stats);
+    state.lowStock = data.low_stock || [];
 
     renderInventoryTable();
     renderOrdersTable();
@@ -510,6 +561,7 @@
   }
 
   async function refreshInvoicesAndProfits() {
+    if (!state.isAdmin) return;
     const [invData, salesData] = await Promise.all([
       apiGet('invoices', { type: $('invoice-type-filter').value }),
       apiGet('sales'),
@@ -675,6 +727,8 @@
       if (target.dataset.rowPub) return publishScreen(Number(target.dataset.rowPub));
       if (target.dataset.rowBcast) return broadcastScreen(Number(target.dataset.rowBcast));
       if (target.dataset.rowDel) return deleteScreen(Number(target.dataset.rowDel));
+      if (target.dataset.rowImg) return pickImageFor(Number(target.dataset.rowImg));
+      if (target.dataset.rowLabel) return window.open(`label.php?id=${Number(target.dataset.rowLabel)}`, '_blank');
     }
     const row = e.target.closest('tr[data-screen-id]');
     if (row) {
@@ -1154,6 +1208,9 @@
         currency: $('set-currency').value.trim(),
         welcome_message: $('set-welcome-msg').value.trim(),
         auto_start_bot: $('set-auto-start').checked,
+        low_stock_threshold: Number($('set-low-stock').value || 0),
+        notify_customer: $('set-notify-customer').checked,
+        daily_backup: $('set-daily-backup').checked,
       });
       renderSettingsForm(res.settings);
       await Promise.all([refreshInventory(), refreshInvoicesAndProfits(), refreshOrders()]);
@@ -1223,6 +1280,17 @@
   // Live polling for bot status, logs, and incoming orders
   setInterval(async () => {
     try {
+      if (!state.isAdmin) {
+        const od = await apiGet('orders', { status: $('order-status-filter').value });
+        const prev = state.lastPendingCount;
+        if (prev !== null && od.pending_orders_count !== prev) {
+          state.orders = od.orders || [];
+          renderOrdersTable();
+          if (od.pending_orders_count > prev) showToast('وصل طلب شاشة جديد! 🛒', 'info');
+        }
+        renderPendingOrdersBadge(od.pending_orders_count);
+        return;
+      }
       const data = await apiGet('bot_status');
       renderBotRuntime(data.bot_runtime);
       $('sub-count-lbl').textContent = `المشتركون المسجلون في البوت: ${data.subscriber_count}`;
@@ -1239,6 +1307,304 @@
       // Ignore transient polling errors
     }
   }, 4000);
+
+  // --- Tab activation ---
+  function onTabActivated(tab) {
+    if (tab === 'debts') loadDebts().catch((e) => showToast(e.message, 'error'));
+    if (tab === 'reports') loadReport().catch((e) => showToast(e.message, 'error'));
+    if (tab === 'audit') loadAudit().catch((e) => showToast(e.message, 'error'));
+  }
+
+  // --- Debts ---
+  function renderDebts(stats) {
+    if (stats) {
+      $('debt-total-outstanding').textContent = formatPrice(stats.total_outstanding_dzd);
+      $('debt-open-customers').textContent = stats.open_customers ?? 0;
+    }
+    const tbody = $('debts-tbody');
+    if (!state.debts.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="text-center" style="color:var(--text-muted); padding:20px;">لا توجد ديون مسجلة.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = state.debts
+      .map((d) => `
+        <tr>
+          <td class="text-center">${d.id}</td>
+          <td><strong>${escapeHtml(d.customer_name)}</strong><br/><small>${escapeHtml(d.customer_phone || '')}</small></td>
+          <td>${escapeHtml(d.screen_name || '—')}${d.screen_id ? ` ×${d.quantity}` : ''}<br/><small>${escapeHtml(d.note || '')}</small></td>
+          <td class="text-center nowrap">${escapeHtml(formatPrice(d.total_dzd))}</td>
+          <td class="text-center nowrap">${escapeHtml(formatPrice(d.paid_dzd))}</td>
+          <td class="text-center nowrap"><strong class="${d.is_settled ? 'profit-positive' : 'profit-negative'}">${d.is_settled ? '✅ مسدد' : escapeHtml(formatPrice(d.remaining_dzd))}</strong></td>
+          <td class="text-center nowrap">${escapeHtml(d.created_at)}</td>
+          <td class="text-center nowrap">
+            ${d.is_settled ? '' : `<button type="button" class="btn btn-sm btn-success" data-debt-pay="${d.id}">💵 دفعة</button>`}
+            <button type="button" class="btn btn-sm btn-danger admin-only" data-debt-del="${d.id}">🗑</button>
+          </td>
+        </tr>`)
+      .join('');
+  }
+
+  async function loadDebts() {
+    const res = await apiGet('debts');
+    state.debts = res.debts || [];
+    renderDebts(res.debt_stats);
+  }
+
+  $('debt-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await apiPost('create_debt', {
+        customer_name: $('debt-name').value.trim(),
+        customer_phone: $('debt-phone').value.trim(),
+        screen_id: Number($('debt-screen').value || 0),
+        quantity: Number($('debt-qty').value || 1),
+        total_dzd: Number($('debt-total').value || 0),
+        paid_dzd: Number($('debt-paid').value || 0),
+        note: $('debt-note').value.trim(),
+      });
+      state.debts = res.debts || [];
+      renderDebts(res.debt_stats);
+      renderStats(res.stats);
+      renderProfitStats(res.profit_stats);
+      if (res.screens) {
+        state.screens = res.screens;
+      }
+      await refreshInventory();
+      $('debt-form').reset();
+      $('debt-qty').value = 1;
+      $('debt-paid').value = 0;
+      showToast('تم تسجيل الدين.', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  $('debt-screen').addEventListener('change', () => {
+    const item = state.screens.find((s) => String(s.id) === $('debt-screen').value);
+    if (item && !$('debt-total').value) {
+      $('debt-total').value = item.price_dzd * Number($('debt-qty').value || 1);
+    }
+  });
+
+  $('debts-tbody').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    try {
+      if (btn.dataset.debtPay) {
+        const d = state.debts.find((x) => x.id === Number(btn.dataset.debtPay));
+        const raw = window.prompt(`مبلغ الدفعة من ${d.customer_name} (المتبقي ${d.remaining_dzd}):`, String(d.remaining_dzd));
+        if (raw === null) return;
+        const res = await apiPost('add_debt_payment', { id: d.id, amount_dzd: Number(raw) });
+        state.debts = res.debts || [];
+        renderDebts(res.debt_stats);
+        showToast('تم تسجيل الدفعة.', 'success');
+      } else if (btn.dataset.debtDel) {
+        if (!window.confirm('حذف سجل الدين نهائياً؟ (لا يعيد القطعة للمخزون)')) return;
+        const res = await apiPost('delete_debt', { id: Number(btn.dataset.debtDel) });
+        state.debts = res.debts || [];
+        renderDebts(res.debt_stats);
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  // --- Reports ---
+  function renderReportChart(series) {
+    const box = $('report-chart');
+    const W = 800;
+    const H = 220;
+    const pad = { t: 10, r: 8, b: 26, l: 8 };
+    const max = Math.max(1, ...series.map((d) => Math.max(d.revenue_dzd, d.profit_dzd)));
+    const slot = (W - pad.l - pad.r) / series.length;
+    const bw = Math.max(2, slot * 0.38);
+    const y = (v) => pad.t + (H - pad.t - pad.b) * (1 - Math.max(0, v) / max);
+    const bars = series
+      .map((d, i) => {
+        const x = pad.l + i * slot + slot * 0.1;
+        const base = H - pad.b;
+        return `<g><title>${d.date}\nالمبيعات: ${d.revenue_dzd}\nالفائدة: ${d.profit_dzd}\nالقطع: ${d.units}</title>
+          <rect x="${x.toFixed(1)}" y="${y(d.revenue_dzd).toFixed(1)}" width="${bw.toFixed(1)}" height="${(base - y(d.revenue_dzd)).toFixed(1)}" fill="#93c5fd" rx="1"/>
+          <rect x="${(x + bw + 1).toFixed(1)}" y="${y(d.profit_dzd).toFixed(1)}" width="${bw.toFixed(1)}" height="${(base - y(d.profit_dzd)).toFixed(1)}" fill="#16a34a" rx="1"/></g>`;
+      })
+      .join('');
+    const first = series[0] ? series[0].date : '';
+    const last = series.length ? series[series.length - 1].date : '';
+    box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="مبيعات وأرباح يومية">
+        <line x1="${pad.l}" y1="${H - pad.b}" x2="${W - pad.r}" y2="${H - pad.b}" stroke="#cbd5e1"/>
+        ${bars}
+        <text x="${pad.l}" y="${H - 8}" font-size="11" fill="#64748b">${first}</text>
+        <text x="${W - pad.r}" y="${H - 8}" font-size="11" fill="#64748b" text-anchor="end">${last}</text>
+      </svg>
+      <div class="report-legend"><span><i style="background:#93c5fd"></i>المبيعات</span><span><i style="background:#16a34a"></i>الفائدة</span></div>`;
+  }
+
+  async function loadReport() {
+    const res = await apiGet('report', { days: $('report-days').value });
+    const r = res.report;
+    $('rep-revenue').textContent = formatPrice(r.totals.revenue_dzd);
+    $('rep-profit').textContent = formatPrice(r.totals.profit_dzd);
+    $('rep-units').textContent = r.totals.units;
+    renderReportChart(r.series);
+    $('top-screens-tbody').innerHTML = r.top_screens.length
+      ? r.top_screens
+          .map((t) => `<tr><td>${escapeHtml(t.screen_name)}</td><td class="text-center">${t.units}</td><td class="text-center nowrap">${escapeHtml(formatPrice(t.revenue_dzd))}</td><td class="text-center nowrap">${escapeHtml(formatPrice(t.profit_dzd))}</td></tr>`)
+          .join('')
+      : '<tr><td colspan="4" class="text-center" style="color:var(--text-muted); padding:16px;">لا توجد مبيعات في هذه الفترة.</td></tr>';
+  }
+  $('report-days').addEventListener('change', () => loadReport().catch((e) => showToast(e.message, 'error')));
+
+  // --- Audit log ---
+  async function loadAudit() {
+    const res = await apiGet('audit_log', { limit: 300 });
+    $('audit-tbody').innerHTML = (res.audit || []).length
+      ? res.audit
+          .map((a) => `<tr><td class="text-center nowrap">${escapeHtml(a.created_at)}</td><td>${escapeHtml(a.username || '—')}</td><td><code>${escapeHtml(a.action)}</code></td><td style="word-break:break-word;">${escapeHtml(a.details)}</td></tr>`)
+          .join('')
+      : '<tr><td colspan="4" class="text-center" style="color:var(--text-muted); padding:16px;">لا توجد عمليات مسجلة بعد.</td></tr>';
+  }
+  $('btn-reload-audit').addEventListener('click', () => loadAudit().catch((e) => showToast(e.message, 'error')));
+
+  // --- Images & labels ---
+  function pickImageFor(screenId) {
+    if (!screenId) {
+      showToast('يرجى تحديد شاشة من الجدول أولاً.', 'info');
+      return;
+    }
+    state.selectedScreenId = screenId;
+    $('image-file-input').value = '';
+    $('image-file-input').click();
+  }
+
+  $('btn-image-selected').addEventListener('click', () => pickImageFor(state.selectedScreenId));
+  $('image-file-input').addEventListener('change', async () => {
+    const file = $('image-file-input').files[0];
+    if (!file || !state.selectedScreenId) return;
+    const fd = new FormData();
+    fd.append('id', String(state.selectedScreenId));
+    fd.append('image', file);
+    try {
+      const res = await fetch('api.php?action=upload_image', {
+        method: 'POST',
+        headers: { 'X-CSRF-Token': getCsrfToken() },
+        body: fd,
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'فشل رفع الصورة');
+      await refreshInventory();
+      showToast('تم حفظ صورة الشاشة. ستُرسل للزبون عند الطلب عبر البوت.', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  $('btn-label-selected').addEventListener('click', () => {
+    if (!state.selectedScreenId) {
+      showToast('يرجى تحديد شاشة من الجدول أولاً.', 'info');
+      return;
+    }
+    window.open(`label.php?id=${state.selectedScreenId}`, '_blank');
+  });
+  $('btn-label-all').addEventListener('click', () => window.open('label.php?all=1', '_blank'));
+
+  // --- Scan / lookup by code ---
+  function stopScan() {
+    if (state.scanTimer) {
+      clearInterval(state.scanTimer);
+      state.scanTimer = null;
+    }
+    if (state.scanStream) {
+      state.scanStream.getTracks().forEach((t) => t.stop());
+      state.scanStream = null;
+    }
+    $('scan-video').hidden = true;
+  }
+
+  async function lookupScreenCode(code) {
+    const clean = String(code || '').trim();
+    if (!clean) return;
+    try {
+      const res = await apiGet('find_screen', { code: clean });
+      const item = res.screen;
+      stopScan();
+      closeModal('scan-modal');
+      $('inv-search').value = '';
+      $('inv-brand-filter').value = '';
+      $('inv-only-avail').checked = false;
+      await refreshInventory();
+      state.selectedScreenId = item.id;
+      renderInventoryTable();
+      const row = document.querySelector(`tr[data-screen-id="${item.id}"]`);
+      if (row) row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      showToast(`${item.display_name} — الكمية: ${item.quantity} — ${formatPrice(item.price_dzd)}`, 'success');
+    } catch (err) {
+      $('scan-status').textContent = err.message;
+    }
+  }
+
+  $('btn-scan-code').addEventListener('click', () => {
+    $('scan-input').value = '';
+    $('scan-status').textContent = 'أدخل الرمز يدوياً (مثال: SCR-12) أو استعمل قارئ باركود، أو شغّل الكاميرا.';
+    openModal('scan-modal');
+    setTimeout(() => $('scan-input').focus(), 50);
+  });
+  $('btn-scan-go').addEventListener('click', () => lookupScreenCode($('scan-input').value));
+  $('scan-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      lookupScreenCode($('scan-input').value);
+    }
+  });
+  document.querySelector('[data-close-modal="scan-modal"]').addEventListener('click', stopScan);
+
+  $('btn-scan-camera').addEventListener('click', async () => {
+    if (!('BarcodeDetector' in window) || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      $('scan-status').textContent = 'متصفحك لا يدعم مسح الكاميرا (يعمل في Chrome على أندرويد). يمكنك إدخال الرمز يدوياً أو استعمال قارئ باركود.';
+      return;
+    }
+    try {
+      const detector = new window.BarcodeDetector({ formats: ['qr_code', 'code_128', 'ean_13'] });
+      state.scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      const video = $('scan-video');
+      video.srcObject = state.scanStream;
+      video.hidden = false;
+      await video.play();
+      $('scan-status').textContent = 'وجّه الكاميرا نحو ملصق الشاشة...';
+      state.scanTimer = setInterval(async () => {
+        try {
+          const codes = await detector.detect(video);
+          if (codes.length) {
+            await lookupScreenCode(codes[0].rawValue);
+          }
+        } catch (_e) {
+          // ignore frame errors
+        }
+      }, 500);
+    } catch (err) {
+      stopScan();
+      $('scan-status').textContent = 'تعذر تشغيل الكاميرا: ' + err.message;
+    }
+  });
+
+  // --- Backup & low stock from settings ---
+  $('btn-backup-now').addEventListener('click', async () => {
+    try {
+      const res = await apiPost('backup_now', {});
+      showToast(res.message || 'تم إرسال النسخة الاحتياطية.', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+  $('btn-check-low-stock').addEventListener('click', async () => {
+    try {
+      const res = await apiPost('check_low_stock', {});
+      state.lowStock = res.low_stock || [];
+      renderLowStockBanner();
+      showToast(res.alerted ? `تم إرسال تنبيه عن ${res.alerted} شاشة.` : 'لا توجد شاشات جديدة منخفضة المخزون.', 'info');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
 
   loadBootstrap().catch((err) => showToast(err.message, 'error'));
 })();

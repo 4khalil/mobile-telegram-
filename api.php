@@ -14,11 +14,70 @@ app_session_start();
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 
+const STAFF_HIDDEN_KEYS = [
+    'cost_dzd', 'profit_per_unit', 'profit_stats', 'total_cost_dzd', 'total_profit_dzd',
+    'unit_cost_dzd', 'profit_dzd', 'bot_token', 'channel_id', 'admin_chat_id',
+    'users', 'environment', 'logs', 'sales', 'invoices', 'bot_runtime', 'audit',
+];
+
+const ADMIN_ONLY_ACTIONS = [
+    'save_settings', 'bot_start', 'bot_stop', 'bot_status', 'bot_logs', 'clear_logs',
+    'publish_catalog', 'publish_screen', 'broadcast_message', 'broadcast_screen',
+    'broadcast_new_screens', 'broadcast_invoice', 'create_user', 'delete_user',
+    'delete_screen', 'delete_order', 'invoices', 'invoice', 'create_invoice',
+    'delete_invoice', 'sales', 'report', 'export_csv', 'audit_log', 'backup_now',
+    'delete_debt',
+];
+
+function strip_for_staff(array $data): array
+{
+    $out = [];
+    foreach ($data as $key => $value) {
+        if (is_string($key) && in_array($key, STAFF_HIDDEN_KEYS, true)) {
+            continue;
+        }
+        $out[$key] = is_array($value) ? strip_for_staff($value) : $value;
+    }
+    return $out;
+}
+
 function json_response(array $payload, int $status = 200): never
 {
+    $ctx = $GLOBALS['app_ctx'] ?? null;
+    if ($ctx !== null && $status < 400 && !empty($payload['ok'])) {
+        if (!empty($ctx['hook'])) {
+            try {
+                ($ctx['hook'])();
+            } catch (Throwable $e) {
+                error_log('screenshop audit error: ' . $e->getMessage());
+            }
+        }
+        if (empty($ctx['is_admin'])) {
+            $payload = strip_for_staff($payload);
+        }
+    }
     http_response_code($status);
     echo json_encode($payload, JSON_UNESCAPED_UNICODE);
     exit;
+}
+
+/** Runs a Telegram side effect without ever failing the main request. */
+function safe_telegram(callable $fn): void
+{
+    try {
+        $fn();
+    } catch (Throwable $e) {
+        error_log('screenshop telegram side-effect error: ' . $e->getMessage());
+    }
+}
+
+function csv_cell(mixed $v): string
+{
+    $str = (string)$v;
+    if ($str !== '' && !is_numeric($str) && preg_match('/^[=+\-@\t\r]/', $str)) {
+        $str = "'" . $str; // neutralise spreadsheet formula injection
+    }
+    return '"' . str_replace('"', '""', $str) . '"';
 }
 
 function read_json_body(): array
@@ -58,6 +117,34 @@ try {
         }
     }
 
+    $currentUser = $auth['current_user'] ?? [];
+    $isAdmin = (($currentUser['role'] ?? 'admin') === 'admin');
+    $actor = (string)($currentUser['username'] ?? '');
+    $isPost = (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST');
+
+    if (!$isAdmin && in_array($action, ADMIN_ONLY_ACTIONS, true)) {
+        json_response(['ok' => false, 'error' => 'ليست لديك صلاحية لهذه العملية.'], 403);
+    }
+
+    $GLOBALS['audit_extra'] = '';
+    $GLOBALS['app_ctx'] = [
+        'is_admin' => $isAdmin,
+        'hook' => function () use ($db, $action, $actor, $isPost): void {
+            if (!$isPost || $action === 'logout') {
+                return;
+            }
+            $details = (string)($GLOBALS['audit_extra'] ?? '');
+            if ($details === '') {
+                $body = read_json_body();
+                foreach (['password', 'new_password', 'confirm_password', 'bot_token', 'csrf_token'] as $secret) {
+                    unset($body[$secret]);
+                }
+                $details = json_encode($body, JSON_UNESCAPED_UNICODE) ?: '';
+            }
+            $db->addAudit($actor, $action, $details);
+        },
+    ];
+
     $telegram = new TelegramService($db);
     $botMgr = new BotProcessManager($db);
 
@@ -87,6 +174,9 @@ try {
                 'invoices' => $db->listInvoices($invoiceType),
                 'sales' => $db->listSales(),
                 'logs' => $db->getLogs(120),
+                'debts' => $db->listDebts(),
+                'debt_stats' => $db->getDebtStats(),
+                'low_stock' => $db->listLowStock((int)$db->loadSettings()['low_stock_threshold']),
                 'constants' => [
                     'quality_options' => QUALITY_OPTIONS,
                     'brand_suggestions' => BRAND_SUGGESTIONS,
@@ -115,8 +205,9 @@ try {
                 (int)($data['price_dzd'] ?? 0),
                 (int)($data['quantity'] ?? 0),
                 (string)($data['notes'] ?? ''),
-                (int)($data['cost_dzd'] ?? 0)
+                $isAdmin ? (int)($data['cost_dzd'] ?? 0) : 0
             );
+            $GLOBALS['audit_extra'] = 'إضافة: ' . $item['display_name'] . ' | السعر ' . $item['price_dzd'] . ' | الكمية ' . $item['quantity'];
             json_response([
                 'ok' => true,
                 'screen' => $item,
@@ -131,6 +222,10 @@ try {
             if ($id <= 0) {
                 throw new InvalidArgumentException('معرف الشاشة غير صالح.');
             }
+            $before = $db->getScreen($id);
+            if ($before === null) {
+                json_response(['ok' => false, 'error' => "الشاشة رقم {$id} غير موجودة."], 404);
+            }
             $item = $db->updateScreen(
                 $id,
                 (string)($data['brand'] ?? ''),
@@ -139,8 +234,16 @@ try {
                 (int)($data['price_dzd'] ?? 0),
                 (int)($data['quantity'] ?? 0),
                 (string)($data['notes'] ?? ''),
-                (int)($data['cost_dzd'] ?? 0)
+                $isAdmin ? (int)($data['cost_dzd'] ?? 0) : (int)$before['cost_dzd']
             );
+            $changes = [];
+            foreach (['price_dzd' => 'السعر', 'cost_dzd' => 'التكلفة', 'quantity' => 'الكمية', 'brand' => 'الماركة', 'model' => 'الموديل', 'quality' => 'الجودة', 'notes' => 'ملاحظات'] as $f => $label) {
+                if ($before[$f] !== $item[$f]) {
+                    $changes[] = "{$label}: {$before[$f]} ← {$item[$f]}";
+                }
+            }
+            $GLOBALS['audit_extra'] = "تعديل #{$id} {$item['display_name']}: " . ($changes ? implode(' | ', $changes) : 'بدون تغيير');
+            safe_telegram(fn() => $telegram->checkLowStock($id));
             json_response([
                 'ok' => true,
                 'screen' => $item,
@@ -161,6 +264,8 @@ try {
                 json_response(['ok' => false, 'error' => "الشاشة رقم {$id} غير موجودة."], 404);
             }
             $updated = $db->adjustQuantity($id, $delta);
+            $GLOBALS['audit_extra'] = "كمية #{$id} {$existing['display_name']}: {$existing['quantity']} ← {$updated['quantity']}";
+            safe_telegram(fn() => $telegram->checkLowStock($id));
             if ($delta < 0 && (int)$existing['quantity'] > 0) {
                 $soldQty = min((int)$existing['quantity'], abs($delta));
                 $db->recordSale(
@@ -206,9 +311,15 @@ try {
             $data = read_json_body();
             $id = (int)($data['id'] ?? 0);
             $status = (string)($data['status'] ?? '');
+            $previous = $db->getOrder($id);
             $updated = $db->updateOrderStatus($id, $status);
             if ($updated === null) {
                 json_response(['ok' => false, 'error' => 'الطلب غير موجود.'], 404);
+            }
+            $GLOBALS['audit_extra'] = "طلب #{$id}: {$previous['status']} ← {$updated['status']}";
+            if ($previous['status'] !== $updated['status']) {
+                safe_telegram(fn() => $telegram->notifyCustomerOrderStatus($updated));
+                safe_telegram(fn() => $telegram->checkLowStock($updated['screen_id'] !== null ? (int)$updated['screen_id'] : null));
             }
             json_response([
                 'ok' => true,
@@ -450,6 +561,138 @@ try {
                 'deleted' => $deleted,
                 'users' => $db->listUsers(),
                 'message' => 'تم حذف المستخدم.',
+            ]);
+
+        case 'find_screen':
+            $code = (string)($_GET['code'] ?? '');
+            $sid = InventoryDatabase::parseScreenCode($code);
+            $found = $sid !== null ? $db->getScreen($sid) : null;
+            if ($found === null) {
+                json_response(['ok' => false, 'error' => 'لم يتم العثور على شاشة بهذا الرمز.'], 404);
+            }
+            json_response(['ok' => true, 'screen' => $found]);
+
+        case 'upload_image':
+            $id = (int)($_POST['id'] ?? 0);
+            $existingScreen = $id > 0 ? $db->getScreen($id) : null;
+            if ($existingScreen === null) {
+                throw new InvalidArgumentException('الشاشة غير موجودة.');
+            }
+            $file = $_FILES['image'] ?? null;
+            if (!is_array($file) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || !is_uploaded_file((string)$file['tmp_name'])) {
+                throw new InvalidArgumentException('لم يتم رفع أي صورة صالحة.');
+            }
+            if ((int)$file['size'] > 3 * 1024 * 1024) {
+                throw new InvalidArgumentException('حجم الصورة يجب ألا يتجاوز 3 ميغابايت.');
+            }
+            $mime = (new finfo(FILEINFO_MIME_TYPE))->file((string)$file['tmp_name']);
+            $exts = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'];
+            if (!isset($exts[$mime]) || @getimagesize((string)$file['tmp_name']) === false) {
+                throw new InvalidArgumentException('الصيغ المسموحة: JPG أو PNG أو WEBP.');
+            }
+            $name = bin2hex(random_bytes(10)) . '.' . $exts[$mime];
+            $dest = app_uploads_dir() . DIRECTORY_SEPARATOR . $name;
+            if (!move_uploaded_file((string)$file['tmp_name'], $dest)) {
+                throw new RuntimeException('تعذر حفظ الصورة على الخادم.');
+            }
+            $oldImage = (string)$existingScreen['image_path'];
+            $updatedScreen = $db->setScreenImage($id, 'uploads/' . $name);
+            if ($oldImage !== '') {
+                @unlink(app_uploads_dir() . DIRECTORY_SEPARATOR . basename($oldImage));
+            }
+            $GLOBALS['audit_extra'] = "صورة #{$id} {$updatedScreen['display_name']}";
+            json_response(['ok' => true, 'screen' => $updatedScreen]);
+
+        case 'debts':
+            json_response([
+                'ok' => true,
+                'debts' => $db->listDebts(((string)($_GET['only_open'] ?? '0')) === '1'),
+                'debt_stats' => $db->getDebtStats(),
+            ]);
+
+        case 'debt_payments':
+            json_response(['ok' => true, 'payments' => $db->listDebtPayments((int)($_GET['id'] ?? 0))]);
+
+        case 'create_debt':
+            $data = read_json_body();
+            $sid = (int)($data['screen_id'] ?? 0);
+            $debt = $db->createDebt(
+                (string)($data['customer_name'] ?? ''),
+                (string)($data['customer_phone'] ?? ''),
+                (int)($data['total_dzd'] ?? 0),
+                (int)($data['paid_dzd'] ?? 0),
+                (string)($data['note'] ?? ''),
+                $sid > 0 ? $sid : null,
+                max(1, (int)($data['quantity'] ?? 1))
+            );
+            $GLOBALS['audit_extra'] = "دين #{$debt['id']} {$debt['customer_name']}: {$debt['total_dzd']} (مدفوع {$debt['paid_dzd']})";
+            if ($debt['screen_id'] !== null) {
+                safe_telegram(fn() => $telegram->checkLowStock((int)$debt['screen_id']));
+            }
+            json_response([
+                'ok' => true,
+                'debt' => $debt,
+                'debts' => $db->listDebts(),
+                'debt_stats' => $db->getDebtStats(),
+                'stats' => $db->getStats(),
+                'profit_stats' => $db->getProfitStats(),
+                'screens' => $db->listScreens('', false, ''),
+            ]);
+
+        case 'add_debt_payment':
+            $data = read_json_body();
+            $debt = $db->addDebtPayment((int)($data['id'] ?? 0), (int)($data['amount_dzd'] ?? 0));
+            $GLOBALS['audit_extra'] = "دفعة على دين #{$debt['id']} {$debt['customer_name']}: " . (int)($data['amount_dzd'] ?? 0) . " (المتبقي {$debt['remaining_dzd']})";
+            json_response([
+                'ok' => true,
+                'debt' => $debt,
+                'debts' => $db->listDebts(),
+                'debt_stats' => $db->getDebtStats(),
+            ]);
+
+        case 'delete_debt':
+            $data = read_json_body();
+            $did = (int)($data['id'] ?? 0);
+            $deleted = $db->deleteDebt($did);
+            $GLOBALS['audit_extra'] = "حذف دين #{$did}";
+            json_response([
+                'ok' => true,
+                'deleted' => $deleted,
+                'debts' => $db->listDebts(),
+                'debt_stats' => $db->getDebtStats(),
+            ]);
+
+        case 'report':
+            json_response([
+                'ok' => true,
+                'report' => $db->getProfitReport((int)($_GET['days'] ?? 30)),
+            ]);
+
+        case 'export_csv':
+            [$basename, $header, $rows] = $db->getExportTable((string)($_GET['type'] ?? ''));
+            header_remove('Content-Type');
+            header('Content-Type: text/csv; charset=utf-8');
+            header('Content-Disposition: attachment; filename="' . $basename . '-' . date('Y-m-d') . '.csv"');
+            echo "\xEF\xBB\xBF"; // UTF-8 BOM so Excel shows Arabic correctly
+            echo implode(',', array_map('csv_cell', $header)) . "\r\n";
+            foreach ($rows as $row) {
+                echo implode(',', array_map('csv_cell', $row)) . "\r\n";
+            }
+            exit;
+
+        case 'audit_log':
+            json_response(['ok' => true, 'audit' => $db->listAudit((int)($_GET['limit'] ?? 200))]);
+
+        case 'backup_now':
+            $telegram->sendBackup();
+            json_response(['ok' => true, 'message' => 'تم إرسال النسخة الاحتياطية إلى المدير على تيليجرام.']);
+
+        case 'check_low_stock':
+            $sent = $telegram->checkLowStock();
+            json_response([
+                'ok' => true,
+                'alerted' => $sent,
+                'low_stock' => $db->listLowStock((int)$db->loadSettings()['low_stock_threshold']),
             ]);
 
         case 'logout':

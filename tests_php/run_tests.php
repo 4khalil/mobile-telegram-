@@ -459,6 +459,293 @@ $tests = [
             cleanup_temp_dir($dir);
         }
     },
+
+    'test_credit_sale_debts_and_payments' => static function (): void {
+        [$dir, $db] = make_temp_db();
+        try {
+            $s = $db->addScreen('Samsung', 'A52', 'OLED', 8000, 3, '', 5000);
+            $debt = $db->createDebt('أحمد', '0550', 16000, 6000, 'آجل', (int)$s['id'], 2);
+            assert_equals(10000, $debt['remaining_dzd'], 'remaining after partial payment');
+            assert_equals(1, $db->getScreen((int)$s['id'])['quantity'], 'stock deducted for credit sale');
+            $ps = $db->getProfitStats();
+            assert_equals(16000, $ps['total_sales_revenue'], 'credit sale revenue');
+            assert_equals(6000, $ps['total_realized_profit'], 'credit sale profit (8000-5000)*2');
+
+            $over = false;
+            try {
+                $db->addDebtPayment((int)$debt['id'], 10001);
+            } catch (InvalidArgumentException) {
+                $over = true;
+            }
+            assert_true($over, 'overpayment refused');
+
+            $db->addDebtPayment((int)$debt['id'], 4000);
+            assert_equals(6000, $db->getDebtStats()['total_outstanding_dzd'], 'outstanding after payment');
+            $settled = $db->addDebtPayment((int)$debt['id'], 6000);
+            assert_true($settled['is_settled'], 'debt settled');
+            assert_equals(0, $db->getDebtStats()['total_outstanding_dzd'], 'nothing outstanding');
+            assert_equals(0, count($db->listDebts(true)), 'no open debts');
+
+            $noStock = false;
+            try {
+                $db->createDebt('سمير', '', 9000, 0, '', (int)$s['id'], 5);
+            } catch (InvalidArgumentException) {
+                $noStock = true;
+            }
+            assert_true($noStock, 'credit sale refused without stock');
+            assert_equals(1, $db->getScreen((int)$s['id'])['quantity'], 'stock untouched after refusal');
+
+            $plain = $db->createDebt('خالد', '', 3000);
+            assert_equals(3000, $plain['remaining_dzd'], 'plain debt without screen');
+            assert_true($db->deleteDebt((int)$plain['id']), 'debt deleted');
+        } finally {
+            cleanup_temp_dir($dir);
+        }
+    },
+
+    'test_audit_codes_meta_and_settings' => static function (): void {
+        [$dir, $db] = make_temp_db();
+        try {
+            $db->addAudit('ali', 'update_screen', 'السعر: 100 ← 120');
+            $db->addAudit('sara', 'adjust_qty', 'x');
+            $log = $db->listAudit(10);
+            assert_equals(2, count($log), 'audit rows');
+            assert_equals('sara', $log[0]['username'], 'newest first');
+
+            assert_equals(12, InventoryDatabase::parseScreenCode('SCR-12'), 'code SCR-12');
+            assert_equals(7, InventoryDatabase::parseScreenCode(' scr7 '), 'code scr7');
+            assert_equals(5, InventoryDatabase::parseScreenCode('5'), 'bare number');
+            assert_equals(null, InventoryDatabase::parseScreenCode('abc'), 'invalid code');
+
+            assert_equals('d', $db->getMeta('missing', 'd'), 'meta default');
+            $db->setMeta('k', 'v1');
+            $db->setMeta('k', 'v2');
+            assert_equals('v2', $db->getMeta('k'), 'meta upsert');
+
+            $saved = $db->saveSettings(['low_stock_threshold' => 5, 'notify_customer' => false, 'daily_backup' => false]);
+            assert_equals(5, $saved['low_stock_threshold'], 'threshold saved');
+            assert_equals(false, $saved['notify_customer'], 'notify flag saved');
+            assert_equals(false, $saved['daily_backup'], 'backup flag saved');
+            $defaults = (new InventoryDatabase($dir . DIRECTORY_SEPARATOR . 'fresh.db'))->loadSettings();
+            assert_equals(2, $defaults['low_stock_threshold'], 'default threshold');
+            assert_equals(true, $defaults['notify_customer'], 'default notify');
+
+            $s = $db->addScreen('Nokia', '3310', 'Original', 100, 1);
+            $db->setScreenImage((int)$s['id'], 'uploads/abc.jpg');
+            assert_equals('uploads/abc.jpg', $db->getScreen((int)$s['id'])['image_path'], 'image path stored');
+            assert_equals('SCR-' . $s['id'], $db->getScreen((int)$s['id'])['code'], 'screen code');
+        } finally {
+            cleanup_temp_dir($dir);
+        }
+    },
+
+    'test_reports_exports_and_backup_file' => static function (): void {
+        [$dir, $db] = make_temp_db();
+        try {
+            $s = $db->addScreen('Samsung', 'A52', 'OLED', 8000, 10, '', 5000);
+            $db->recordSale((int)$s['id'], $s['display_name'], 2, 5000, 8000);
+            $db->recordSale((int)$s['id'], $s['display_name'], 1, 5000, 8000);
+
+            $rep = $db->getProfitReport(7);
+            assert_equals(7, count($rep['series']), 'series length');
+            assert_equals(date('Y-m-d'), $rep['series'][6]['date'], 'last day is today');
+            assert_equals(24000, $rep['totals']['revenue_dzd'], 'report revenue');
+            assert_equals(9000, $rep['totals']['profit_dzd'], 'report profit');
+            assert_equals(3, $rep['totals']['units'], 'report units');
+            assert_equals(3, $rep['top_screens'][0]['units'], 'top screen units');
+
+            [$name, $header, $rows] = $db->getExportTable('sales');
+            assert_equals('sales', $name, 'export name');
+            assert_equals(2, count($rows), 'export rows');
+            assert_equals(count($header), count($rows[0]), 'header/row width match');
+            $threw = false;
+            try {
+                $db->getExportTable('nope');
+            } catch (InvalidArgumentException) {
+                $threw = true;
+            }
+            assert_true($threw, 'unknown export type rejected');
+
+            $backup = $db->createBackupFile($dir . DIRECTORY_SEPARATOR . 'copy.db');
+            assert_true(is_file($backup), 'backup file exists');
+            $copy = new InventoryDatabase($backup);
+            assert_equals(1, count($copy->listScreens('', false, '')), 'backup contains screens');
+            assert_equals(3, $copy->getProfitStats()['total_sales_units'], 'backup contains sales');
+        } finally {
+            cleanup_temp_dir($dir);
+        }
+    },
+
+    'test_low_stock_alert_once_and_rearm' => static function (): void {
+        [$dir, $db] = make_temp_db();
+        try {
+            $sent = [];
+            $service = new TelegramService($db, static function (string $t, string $m, array $p) use (&$sent): array {
+                $sent[] = [$m, $p];
+                return ['ok' => true, 'result' => []];
+            });
+
+            $s = $db->addScreen('Samsung', 'A52', 'OLED', 8000, 1);
+            $db->saveSettings(['bot_token' => '1:A', 'low_stock_threshold' => 2]);
+            assert_equals(0, $service->checkLowStock(), 'no admin id -> no alert');
+
+            $db->saveSettings(['bot_token' => '1:A', 'admin_chat_id' => '777', 'low_stock_threshold' => 2]);
+            assert_equals(1, $service->checkLowStock(), 'alert sent');
+            assert_equals('777', (string)$sent[0][1]['chat_id'], 'alert goes to admin');
+            assert_true(str_contains($sent[0][1]['text'], 'Samsung A52'), 'alert names the screen');
+
+            assert_equals(0, $service->checkLowStock(), 'not repeated');
+            assert_equals(1, count($sent), 'still one message');
+
+            $db->adjustQuantity((int)$s['id'], 10);
+            assert_equals(0, $service->checkLowStock(), 'restocked -> no alert, re-armed');
+            $db->adjustQuantity((int)$s['id'], -10);
+            assert_equals(1, $service->checkLowStock((int)$s['id']), 'alert again after re-arm');
+            assert_equals(2, count($sent), 'second alert sent');
+        } finally {
+            cleanup_temp_dir($dir);
+        }
+    },
+
+    'test_admin_buttons_accept_reject_and_customer_notice' => static function (): void {
+        [$dir, $db] = make_temp_db();
+        try {
+            $sent = [];
+            $service = new TelegramService($db, static function (string $t, string $m, array $p) use (&$sent): array {
+                $sent[] = [$m, $p];
+                return ['ok' => true, 'result' => []];
+            });
+            $db->saveSettings(['bot_token' => '1:A', 'admin_chat_id' => '777', 'notify_customer' => true, 'low_stock_threshold' => 0]);
+            $s = $db->addScreen('Samsung', 'A52', 'OLED', 8000, 1, '', 5000);
+            $o1 = $db->createOrder((int)$s['id'], $s['display_name'], 'OLED', 8000, 4242, '0550', 'cust', 'Cust', 'addr');
+            $o2 = $db->createOrder((int)$s['id'], $s['display_name'], 'OLED', 8000, 4243, '0551', 'cust2', 'Cust2', 'addr');
+
+            $cb = static fn(int $fromId, string $data): array => ['callback_query' => [
+                'id' => 'q', 'from' => ['id' => $fromId, 'first_name' => 'X'],
+                'message' => ['message_id' => 9, 'chat' => ['id' => $fromId]], 'data' => $data,
+            ]];
+
+            // 1) non-admin is ignored
+            $service->handleUpdate($cb(999, 'adm_ok:' . $o1['id']));
+            assert_equals(ORDER_STATUS_PENDING, $db->getOrder((int)$o1['id'])['status'], 'non-admin cannot accept');
+            assert_equals(1, $db->getScreen((int)$s['id'])['quantity'], 'stock untouched by non-admin');
+
+            // 2) admin accepts: stock deducted, profit recorded, customer notified
+            $sent = [];
+            $service->handleUpdate($cb(777, 'adm_ok:' . $o1['id']));
+            assert_equals(ORDER_STATUS_CONFIRMED, $db->getOrder((int)$o1['id'])['status'], 'admin accepted');
+            assert_equals(0, $db->getScreen((int)$s['id'])['quantity'], 'stock deducted');
+            assert_equals(3000, $db->getProfitStats()['total_realized_profit'], 'profit recorded');
+            $toCustomer = array_values(array_filter($sent, static fn($c) => (string)($c[1]['chat_id'] ?? '') === '4242' && $c[0] === 'sendMessage'));
+            assert_equals(1, count($toCustomer), 'customer notified once');
+            assert_true(str_contains($toCustomer[0][1]['text'], 'تم قبول'), 'customer told accepted');
+            assert_equals(1, count($db->listAudit(10)), 'telegram decision audited');
+
+            // 3) second order cannot be accepted: out of stock, stays pending
+            $sent = [];
+            $service->handleUpdate($cb(777, 'adm_ok:' . $o2['id']));
+            assert_equals(ORDER_STATUS_PENDING, $db->getOrder((int)$o2['id'])['status'], 'out-of-stock refused');
+            assert_true(str_contains(end($sent)[1]['text'], 'الكمية غير متوفرة'), 'admin told why');
+
+            // 4) reject with customer notice, then repeat press is a no-op
+            $sent = [];
+            $service->handleUpdate($cb(777, 'adm_no:' . $o2['id']));
+            assert_equals(ORDER_STATUS_CANCELLED, $db->getOrder((int)$o2['id'])['status'], 'rejected');
+            $notice = array_values(array_filter($sent, static fn($c) => (string)($c[1]['chat_id'] ?? '') === '4243'));
+            assert_true(str_contains($notice[0][1]['text'], 'إلغاء'), 'customer told cancelled');
+            $sent = [];
+            $service->handleUpdate($cb(777, 'adm_ok:' . $o2['id']));
+            assert_equals(ORDER_STATUS_CANCELLED, $db->getOrder((int)$o2['id'])['status'], 'already handled');
+
+            // 5) notifications can be switched off
+            $db->saveSettings(['bot_token' => '1:A', 'admin_chat_id' => '777', 'notify_customer' => false]);
+            $sent = [];
+            assert_equals(false, $service->notifyCustomerOrderStatus($db->getOrder((int)$o1['id'])), 'customer notice disabled');
+            assert_equals(0, count($sent), 'nothing sent when disabled');
+
+            // 6) the admin notification carries the buttons
+            $db->saveSettings(['bot_token' => '1:A', 'admin_chat_id' => '777']);
+            $o3 = $db->createOrder((int)$s['id'], $s['display_name'], 'OLED', 8000, 4244, '0552', 'c3', 'C3', '');
+            $ref = new ReflectionMethod($service, 'notifyAdminOfOrder');
+            $ref->setAccessible(true);
+            $sent = [];
+            $ref->invoke($service, '1:A', $db->loadSettings(), $o3);
+            $kb = $sent[0][1]['reply_markup']['inline_keyboard'][0];
+            assert_equals('adm_ok:' . $o3['id'], $kb[0]['callback_data'], 'accept button');
+            assert_equals('adm_no:' . $o3['id'], $kb[1]['callback_data'], 'reject button');
+        } finally {
+            cleanup_temp_dir($dir);
+        }
+    },
+
+    'test_backup_to_telegram_and_daily_schedule' => static function (): void {
+        [$dir, $db] = make_temp_db();
+        try {
+            $sent = [];
+            $service = new TelegramService($db, static function (string $t, string $m, array $p) use (&$sent): array {
+                if (($p['document'] ?? null) instanceof CURLFile) {
+                    $p['_doc_size'] = filesize($p['document']->getFilename());
+                }
+                $sent[] = [$m, $p];
+                return ['ok' => true, 'result' => []];
+            });
+            $threw = false;
+            try {
+                $service->sendBackup();
+            } catch (TelegramApiException) {
+                $threw = true;
+            }
+            assert_true($threw, 'backup needs token + admin id');
+
+            $db->addScreen('Samsung', 'A52', 'OLED', 8000, 1);
+            $db->saveSettings(['bot_token' => '1:A', 'admin_chat_id' => '777', 'daily_backup' => true]);
+            assert_true($service->runDailyBackupIfDue(), 'daily backup runs first time');
+            assert_equals('sendDocument', $sent[0][0], 'document sent');
+            assert_true($sent[0][1]['document'] instanceof CURLFile, 'file is a CURLFile');
+            assert_true($sent[0][1]['_doc_size'] > 0, 'backup file has content');
+            assert_equals(date('Y-m-d'), $db->getMeta('last_backup_date'), 'backup date recorded');
+            assert_equals(false, $service->runDailyBackupIfDue(), 'not repeated the same day');
+            assert_equals(1, count($sent), 'only one backup sent');
+
+            $db->saveSettings(['bot_token' => '1:A', 'admin_chat_id' => '777', 'daily_backup' => false]);
+            $db->setMeta('last_backup_date', '2000-01-01');
+            assert_equals(false, $service->runDailyBackupIfDue(), 'disabled backup does not run');
+        } finally {
+            cleanup_temp_dir($dir);
+        }
+    },
+
+    'test_order_flow_sends_screen_photo' => static function (): void {
+        [$dir, $db] = make_temp_db();
+        $img = app_uploads_dir() . DIRECTORY_SEPARATOR . 'test-photo-' . uniqid() . '.jpg';
+        try {
+            file_put_contents($img, 'fakejpegdata');
+            $sent = [];
+            $service = new TelegramService($db, static function (string $t, string $m, array $p) use (&$sent): array {
+                $sent[] = [$m, $p];
+                return ['ok' => true, 'result' => []];
+            });
+            $db->saveSettings(['bot_token' => '1:A']);
+            $s = $db->addScreen('Samsung', 'A52', 'OLED', 8000, 2);
+            $update = ['callback_query' => [
+                'id' => 'q', 'from' => ['id' => 55, 'first_name' => 'Z'],
+                'message' => ['message_id' => 1, 'chat' => ['id' => 55]], 'data' => 'order:' . $s['id'],
+            ]];
+
+            $service->handleUpdate($update);
+            assert_equals(0, count(array_filter($sent, static fn($c) => $c[0] === 'sendPhoto')), 'no photo without image');
+
+            $db->setScreenImage((int)$s['id'], 'uploads/' . basename($img));
+            $sent = [];
+            $service->handleUpdate($update);
+            $photos = array_values(array_filter($sent, static fn($c) => $c[0] === 'sendPhoto'));
+            assert_equals(1, count($photos), 'photo sent with image');
+            assert_true($photos[0][1]['photo'] instanceof CURLFile, 'photo is CURLFile');
+        } finally {
+            @unlink($img);
+            cleanup_temp_dir($dir);
+        }
+    },
 ];
 
 $passed = 0;

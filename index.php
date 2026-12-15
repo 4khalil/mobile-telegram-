@@ -35,6 +35,7 @@ $currentUserLabel = htmlspecialchars(
     ENT_QUOTES,
     'UTF-8'
 );
+$isStaffUser = (($currentUser['role'] ?? 'admin') !== 'admin');
 ?>
 <!DOCTYPE html>
 <html lang="ar" dir="rtl">
@@ -45,7 +46,7 @@ $currentUserLabel = htmlspecialchars(
   <title>نظام إدارة وبيع شاشات الهواتف — <?= $shopName ?></title>
   <link rel="stylesheet" href="assets/style.css" />
 </head>
-<body>
+<body class="<?= $isStaffUser ? 'role-staff' : '' ?>">
   <div class="app-container">
     <!-- Header -->
     <header class="top-header">
@@ -95,10 +96,13 @@ $currentUserLabel = htmlspecialchars(
     <nav class="tabs-nav" role="tablist">
       <button type="button" class="tab-btn active" data-tab="inventory">📦 مخزون الشاشات</button>
       <button type="button" class="tab-btn" data-tab="orders" id="tab-btn-orders">🛒 الطلبات</button>
-      <button type="button" class="tab-btn" data-tab="invoices">🧾 الفواتير والفوائد</button>
-      <button type="button" class="tab-btn" data-tab="telegram">🤖 بوت وقناة تيليقرام</button>
+      <button type="button" class="tab-btn" data-tab="debts">💳 الديون</button>
+      <button type="button" class="tab-btn admin-only" data-tab="invoices">🧾 الفواتير والفوائد</button>
+      <button type="button" class="tab-btn admin-only" data-tab="reports">📊 التقارير</button>
+      <button type="button" class="tab-btn admin-only" data-tab="telegram">🤖 بوت وقناة تيليقرام</button>
+      <button type="button" class="tab-btn admin-only" data-tab="audit">📜 سجل العمليات</button>
       <button type="button" class="tab-btn" data-tab="settings">⚙️ الإعدادات</button>
-    </nav>
+      </nav>
 
     <!-- TAB 1: INVENTORY -->
     <section id="tab-inventory" class="tab-panel active">
@@ -127,8 +131,18 @@ $currentUserLabel = htmlspecialchars(
           <button type="button" class="btn btn-secondary" id="btn-restock-selected">➕ زيادة قطعة (+1)</button>
           <button type="button" class="btn" id="btn-publish-selected">📢 نشر في القناة</button>
           <button type="button" class="btn btn-success" id="btn-broadcast-selected">📣 إرسال للمشتركين</button>
-          <button type="button" class="btn btn-danger" id="btn-delete-selected">🗑 حذف</button>
+          <button type="button" class="btn btn-danger admin-only" id="btn-delete-selected">🗑 حذف</button>
         </div>
+
+        <div class="toolbar">
+          <button type="button" class="btn" id="btn-scan-code">📷 مسح باركود / QR</button>
+          <button type="button" class="btn" id="btn-image-selected">🖼 صورة للشاشة المحددة</button>
+          <button type="button" class="btn" id="btn-label-selected">🏷 ملصق QR للمحددة</button>
+          <button type="button" class="btn" id="btn-label-all">🏷 ملصقات كل الشاشات</button>
+          <input type="file" id="image-file-input" accept="image/jpeg,image/png,image/webp" hidden />
+        </div>
+
+        <div id="low-stock-banner" class="low-stock-banner" hidden></div>
 
         <div class="table-wrap">
           <table id="inventory-table">
@@ -194,7 +208,7 @@ $currentUserLabel = htmlspecialchars(
     </section>
 
     <!-- TAB 3: INVOICES & PROFITS -->
-    <section id="tab-invoices" class="tab-panel">
+    <section id="tab-invoices" class="tab-panel admin-only">
       <div class="stats-grid">
         <div class="stat-card">
           <div class="stat-title">إجمالي المبيعات</div>
@@ -273,7 +287,105 @@ $currentUserLabel = htmlspecialchars(
     </section>
 
     <!-- TAB 4: TELEGRAM BOT & CHANNEL -->
-    <section id="tab-telegram" class="tab-panel">
+    <!-- TAB: DEBTS -->
+    <section id="tab-debts" class="tab-panel">
+      <div class="card">
+        <h2 class="card-title">💳 بيع بالآجل (ديون الزبائن)</h2>
+        <div class="stats-grid" style="margin-bottom:12px;">
+          <div class="stat-card"><div class="stat-title">إجمالي الديون المتبقية</div><div class="stat-value profit-negative" id="debt-total-outstanding">0 دج</div></div>
+          <div class="stat-card"><div class="stat-title">زبائن عليهم ديون</div><div class="stat-value" id="debt-open-customers">0</div></div>
+        </div>
+        <form id="debt-form" class="form-grid">
+          <label class="form-label" for="debt-name">اسم الزبون:</label>
+          <input type="text" id="debt-name" required />
+          <label class="form-label" for="debt-phone">الهاتف:</label>
+          <input type="text" id="debt-phone" />
+          <label class="form-label" for="debt-screen">الشاشة (اختياري):</label>
+          <select id="debt-screen"><option value="">— دين بدون شاشة —</option></select>
+          <label class="form-label" for="debt-qty">الكمية:</label>
+          <input type="number" id="debt-qty" min="1" value="1" />
+          <label class="form-label" for="debt-total">المبلغ الإجمالي:</label>
+          <input type="number" id="debt-total" min="1" step="100" required />
+          <label class="form-label" for="debt-paid">المدفوع الآن:</label>
+          <input type="number" id="debt-paid" min="0" step="100" value="0" />
+          <label class="form-label" for="debt-note">ملاحظة:</label>
+          <input type="text" id="debt-note" />
+          <div class="full-row" style="display:flex; justify-content:flex-end;">
+            <button type="submit" class="btn btn-success">💾 تسجيل الدين</button>
+          </div>
+        </form>
+        <p style="font-size:12px; color:var(--text-muted); margin:8px 0 0;">عند اختيار شاشة تُخصم الكمية من المخزون وتُسجَّل الفائدة مباشرة عند البيع.</p>
+      </div>
+      <div class="card">
+        <div class="table-wrap">
+          <table style="min-width:760px;">
+            <thead><tr>
+              <th>#</th><th>الزبون</th><th>الشاشة</th><th class="text-center">الإجمالي</th>
+              <th class="text-center">المدفوع</th><th class="text-center">المتبقي</th><th class="text-center">التاريخ</th><th class="text-center">إجراء</th>
+            </tr></thead>
+            <tbody id="debts-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: REPORTS -->
+    <section id="tab-reports" class="tab-panel">
+      <div class="card">
+        <div class="toolbar">
+          <h2 class="card-title" style="margin:0;">📊 تقارير المبيعات والأرباح</h2>
+          <span class="spacer"></span>
+          <select id="report-days">
+            <option value="7">آخر 7 أيام</option>
+            <option value="30" selected>آخر 30 يوماً</option>
+            <option value="90">آخر 90 يوماً</option>
+          </select>
+        </div>
+        <div class="stats-grid" style="margin:12px 0;">
+          <div class="stat-card"><div class="stat-title">المبيعات</div><div class="stat-value" id="rep-revenue">0 دج</div></div>
+          <div class="stat-card"><div class="stat-title">الفائدة</div><div class="stat-value profit-positive" id="rep-profit">0 دج</div></div>
+          <div class="stat-card"><div class="stat-title">القطع المباعة</div><div class="stat-value" id="rep-units">0</div></div>
+        </div>
+        <div id="report-chart" class="report-chart"></div>
+      </div>
+      <div class="card">
+        <h3 class="card-title">🏆 الأكثر مبيعاً</h3>
+        <div class="table-wrap">
+          <table style="min-width:480px;">
+            <thead><tr><th>الشاشة</th><th class="text-center">القطع</th><th class="text-center">المبيعات</th><th class="text-center">الفائدة</th></tr></thead>
+            <tbody id="top-screens-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h3 class="card-title">⬇️ تصدير إلى Excel (CSV)</h3>
+        <div class="toolbar">
+          <a class="btn" href="api.php?action=export_csv&type=sales">المبيعات</a>
+          <a class="btn" href="api.php?action=export_csv&type=inventory">المخزون</a>
+          <a class="btn" href="api.php?action=export_csv&type=orders">الطلبات</a>
+          <a class="btn" href="api.php?action=export_csv&type=debts">الديون</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: AUDIT -->
+    <section id="tab-audit" class="tab-panel">
+      <div class="card">
+        <div class="toolbar">
+          <h2 class="card-title" style="margin:0;">📜 سجل العمليات</h2>
+          <span class="spacer"></span>
+          <button type="button" class="btn btn-secondary" id="btn-reload-audit">🔄 تحديث</button>
+        </div>
+        <div class="table-wrap">
+          <table style="min-width:640px;">
+            <thead><tr><th class="text-center">الوقت</th><th>المستخدم</th><th>العملية</th><th>التفاصيل</th></tr></thead>
+            <tbody id="audit-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-telegram" class="tab-panel admin-only">
       <div class="card">
         <h2 class="card-title">التحكم في بوت الرد التلقائي للزبائن</h2>
         <div class="toolbar">
@@ -327,7 +439,7 @@ $currentUserLabel = htmlspecialchars(
 
     <!-- TAB 5: SETTINGS -->
     <section id="tab-settings" class="tab-panel">
-      <div class="card">
+      <div class="card admin-only">
         <h2 class="card-title">إعدادات الربط مع تيليقرام والمتجر</h2>
         <form id="settings-form" class="form-grid">
           <label class="form-label" for="set-bot-token">توكن البوت (Bot Token):</label>
@@ -357,13 +469,30 @@ $currentUserLabel = htmlspecialchars(
           <label class="form-label" for="set-welcome-msg">رسالة الترحيب في البوت:</label>
           <textarea id="set-welcome-msg" rows="3"></textarea>
 
+          <label class="form-label" for="set-low-stock">حد تنبيه نفاد المخزون (قطع):</label>
+          <input type="number" id="set-low-stock" min="0" step="1" value="2" />
+
+          <div></div>
+          <label class="checkbox-label">
+            <input type="checkbox" id="set-notify-customer" />
+            إشعار الزبون على تيليقرام عند قبول طلبه أو إلغائه أو تسليمه
+          </label>
+
+          <div></div>
+          <label class="checkbox-label">
+            <input type="checkbox" id="set-daily-backup" />
+            نسخة احتياطية يومية تلقائية إلى المدير على تيليقرام
+          </label>
+
           <div></div>
           <label class="checkbox-label">
             <input type="checkbox" id="set-auto-start" />
             تشغيل البوت تلقائياً عند فتح الموقع / تشغيل الخادم
           </label>
 
-          <div class="full-row" style="display:flex; justify-content:flex-end;">
+          <div class="full-row" style="display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn" id="btn-check-low-stock">⚠️ فحص المخزون الآن</button>
+            <button type="button" class="btn" id="btn-backup-now">💾 إرسال نسخة احتياطية الآن</button>
             <button type="submit" class="btn btn-success">💾 حفظ الإعدادات</button>
           </div>
         </form>
@@ -392,7 +521,7 @@ $currentUserLabel = htmlspecialchars(
           </div>
         </form>
 
-        <div id="users-management-box" style="border-top:1px dashed var(--border); padding-top:14px;">
+        <div id="users-management-box" class="admin-only" style="border-top:1px dashed var(--border); padding-top:14px;">
           <div style="font-weight:700; margin-bottom:10px;">👥 مستخدمو لوحة التحكم</div>
           <div class="toolbar" style="margin-bottom:10px;">
             <input type="text" id="new-user-username" placeholder="اسم المستخدم الجديد" style="min-width:150px;" />
@@ -421,7 +550,7 @@ $currentUserLabel = htmlspecialchars(
         </div>
       </div>
 
-      <div class="card">
+      <div class="card admin-only">
         <h2 class="card-title">🩺 جاهزية الاستضافة والخادم</h2>
         <div id="hosting-status-box" style="font-size:13px; line-height:1.9; color:var(--text-muted);">
           جاري فحص بيئة الخادم...
@@ -467,14 +596,14 @@ $currentUserLabel = htmlspecialchars(
               <datalist id="quality-datalist"></datalist>
             </div>
 
-            <label class="form-label" for="scr-cost">سعر الشراء (التكلفة):</label>
-            <input type="number" id="scr-cost" min="0" step="100" value="0" />
+            <label class="form-label admin-only" for="scr-cost">سعر الشراء (التكلفة):</label>
+            <input type="number" class="admin-only" id="scr-cost" min="0" step="100" value="0" />
 
             <label class="form-label" for="scr-price">سعر البيع:</label>
             <input type="number" id="scr-price" min="0" step="100" value="0" required />
 
-            <span class="form-label">الفائدة للقطعة:</span>
-            <div id="scr-profit-preview" style="font-weight:700; color:var(--success);">0 دج</div>
+            <span class="form-label admin-only">الفائدة للقطعة:</span>
+            <div class="admin-only" id="scr-profit-preview" style="font-weight:700; color:var(--success);">0 دج</div>
 
             <label class="form-label" for="scr-qty">الكمية المتوفرة:</label>
             <input type="number" id="scr-qty" min="0" step="1" value="1" required />
@@ -591,6 +720,25 @@ $currentUserLabel = htmlspecialchars(
         <span class="spacer"></span>
         <button type="button" class="btn" onclick="window.print()">🖨️ طباعة الفاتورة</button>
         <button type="button" class="btn btn-secondary" data-close-modal="invoice-details-modal">إغلاق</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: SCAN CODE -->
+  <div class="modal-backdrop" id="scan-modal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>📷 مسح باركود / QR الشاشة</h3>
+        <button type="button" class="modal-close" data-close-modal="scan-modal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <video id="scan-video" class="scan-video" playsinline muted hidden></video>
+        <p id="scan-status" style="color:var(--text-muted); font-size:13px;">أدخل الرمز يدوياً (مثال: SCR-12) أو استعمل قارئ باركود، أو شغّل الكاميرا.</p>
+        <div class="toolbar">
+          <input type="text" id="scan-input" class="grow" placeholder="SCR-12" autocomplete="off" />
+          <button type="button" class="btn btn-success" id="btn-scan-go">🔎 بحث</button>
+          <button type="button" class="btn" id="btn-scan-camera">📷 تشغيل الكاميرا</button>
+        </div>
       </div>
     </div>
   </div>

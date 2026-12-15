@@ -88,6 +88,7 @@ if ($onceMode) {
             }
             $db->setBotUpdateOffset($offset);
         }
+        $telegram->runPeriodicTasks();
     } catch (Throwable $exc) {
         $db->addLog("⚠️ خطأ في فحص البوت (Cron): {$exc->getMessage()}");
     }
@@ -100,6 +101,7 @@ if ($onceMode) {
     exit(0);
 }
 
+$lastPeriodic = 0;
 while (true) {
     $runtime = $db->getBotRuntime();
     if (!empty($runtime['stop_requested'])) {
@@ -151,6 +153,11 @@ while (true) {
                     }
                 }
                 $db->setBotUpdateOffset($offset);
+            }
+
+            if (time() - $lastPeriodic >= 300) {
+                $lastPeriodic = time();
+                $telegram->runPeriodicTasks();
             }
         }
     } catch (Throwable $exc) {
